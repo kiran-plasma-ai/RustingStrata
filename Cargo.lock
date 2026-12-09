@@ -905,6 +905,7 @@ dependencies = [
  "image",
  "indexmap",
  "indicatif",
+ "libc",
  "libloading 0.9.0",
  "memmap2",
  "minijinja",
