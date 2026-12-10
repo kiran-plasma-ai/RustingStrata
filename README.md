@@ -12,6 +12,18 @@ types and the notes for each model are in [docs/MODELS.md](docs/MODELS.md).
 
 Version 1.8.2.
 
+## Real Qwen4 traffic on the RX 6800 XT
+
+![Real-traffic median decode on the RX 6800 XT](docs/real-cache-decode.png)
+
+The `llm-visuals --bench` score is **not** a real-life decode estimate. It sends cold prompts with
+`cache_prompt: false`, forces 256 generated tokens, and measured 73-89 tok/s on this machine. Organic traffic is
+prompt-cache-heavy, and the cache hits are what keep decode high: 936 ordinary requests logged by llm-visuals between
+13:26 and 16:16 had a 98.7% prompt-cache share and a **152.5 tok/s median decode**, with 0.97 s median TTFT. Experts
+were fully resident (10,496/10,496 on the GPU, zero misses), so neither the bench nor the real rate is spill-limited.
+Use the organic numbers for serving expectations; use the synthetic bench only for cold-prefill comparisons.
+
+
 ## Numbers
 
 Qwen3.6-35B-A3B on an RTX 3060 12 GB (Ryzen 5 7600X, 32 GB RAM), CUDA, greedy, against llama.cpp tuned for the same

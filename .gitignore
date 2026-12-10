@@ -7,3 +7,9 @@
 /docs/LOOP_LOG.md
 /docs/superpowers/
 /DeepSeekAndGLMOptimizePlan.md
+
+# Semgrep generated outputs (rules/tests under .semgrep/ are source, not artifacts)
+*.sarif
+semgrep-*.json
+semgrep-*.log
+.semgrep/cache/

@@ -43,7 +43,13 @@ use crate::quant::GgmlType;
 use anyhow::{bail, ensure, Context};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::time::Duration;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant, SystemTime};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 
 /// Hits and misses of one layer's routing read from the mailbox (a slot < 0 is an expert on the CPU). R1 prints
 /// their sum per run; `record` and the hit rate use the same numbers.
@@ -205,8 +211,12 @@ struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: O
 /// slots, which is copied only at a prompt's start and end; the VRAM goes to the slots' live state and the experts.
 fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<Vec<(Buf, Buf)>> {
     let a = |n: usize| -> anyhow::Result<Buf> { match if host { g.host_buf(n)? } else { None } { Some(b) => Ok(b), None => g.alloc(n) } };
+    saved_lens(layers).map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
+}
+
+/// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
+fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
-        .map(|(c, s)| Ok((a(c)?, a(s)?))).collect()
 }
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
@@ -219,6 +229,16 @@ struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
+
+/// One state handed to the background prompt-cache writer. The state is shared, not copied: a 128K state is GBs.
+struct PromptCacheJob {
+    path: PathBuf,
+    state: Arc<Parked>,
+    fingerprint: u64,
+    bytes_per_sec: u64,
+    max_bytes: u64,
+    max_entries: usize,
+}
 
 impl Parked {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
@@ -239,6 +259,163 @@ impl Parked {
                         && m.len() / self.ids.len() == n.len() / other.ids.len())
             })
     }
+}
+
+fn prompt_cache_key(pk: &Parked, fingerprint: u64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    fingerprint.hash(&mut h);
+    pk.owner.hash(&mut h);
+    pk.ids.hash(&mut h);
+    pk.sys.hash(&mut h);
+    pk.parts.len().hash(&mut h);
+    for part in &pk.parts {
+        part.slot.len().hash(&mut h);
+        for b in &part.slot { b.len().hash(&mut h); }
+        part.kv.len().hash(&mut h);
+        for b in &part.kv {
+            (if pk.ids.is_empty() { 0 } else { b.len() / pk.ids.len() }).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn prompt_cache_file(dir: &Path, key: u64) -> PathBuf { dir.join(format!("state-{key:016x}.pc")) }
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+/// A writer that applies backpressure: 64 MiB chunks, a byte-rate budget and an I/O-pressure gate.
+struct GuardedWriter {
+    file: std::fs::File,
+    bytes_per_sec: u64,
+    started: Instant,
+    written: u64,
+}
+
+impl GuardedWriter {
+    fn new(file: std::fs::File, bytes_per_sec: u64) -> Self {
+        Self { file, bytes_per_sec: bytes_per_sec.max(1 << 20), started: Instant::now(), written: 0 }
+    }
+
+    fn pressure_gate() {
+        #[cfg(target_os = "linux")]
+        let started = Instant::now();
+        #[cfg(target_os = "linux")]
+        loop {
+            let full = std::fs::read_to_string("/proc/pressure/io").ok().and_then(|s| {
+                s.lines().find_map(|l| l.strip_prefix("full ")).and_then(|f| {
+                    f.split_whitespace().find_map(|x| x.strip_prefix("avg10=")).and_then(|v| v.parse::<f32>().ok())
+                })
+            });
+            if full.is_none_or(|v| v < 5.0) || started.elapsed() > Duration::from_secs(10) { break; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.file.flush()?;
+        self.file.sync_data()?;
+        #[cfg(unix)]
+        unsafe { libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED); }
+        Ok(())
+    }
+}
+
+impl std::io::Write for GuardedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            Self::pressure_gate();
+            let n = (buf.len() - done).min(8 << 20);
+            self.file.write_all(&buf[done..done + n])?;
+            done += n;
+            self.written += n as u64;
+            let target = Duration::from_secs_f64(self.written as f64 / self.bytes_per_sec as f64);
+            let elapsed = self.started.elapsed();
+            if target > elapsed { std::thread::sleep(target - elapsed); }
+        }
+        Ok(done)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.file.flush() }
+}
+
+fn evict_prompt_cache(dir: &Path, max_bytes: u64, max_entries: usize) -> anyhow::Result<()> {
+    let mut files = vec![];
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("pc") { continue; }
+        let m = e.metadata()?;
+        files.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), p, m.len()));
+    }
+    files.sort_by_key(|x| x.0);
+    let mut total: u64 = files.iter().map(|x| x.2).sum();
+    let mut n = files.len();
+    for (_, p, len) in files {
+        if total <= max_bytes && n <= max_entries { break; }
+        if std::fs::remove_file(&p).is_ok() { total = total.saturating_sub(len); n = n.saturating_sub(1); }
+    }
+    Ok(())
+}
+
+fn write_prompt_cache_job(job: PromptCacheJob) -> anyhow::Result<()> {
+    if job.state.bytes() as u64 > job.max_bytes {
+        crate::say!("warning: prompt cache state is {} B, over the {} B limit; not cached", job.state.bytes(), job.max_bytes);
+        return Ok(());
+    }
+    let dir = job.path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = job.path.with_extension("tmp");
+    let run = (|| -> anyhow::Result<()> {
+        let f = std::fs::File::create(&tmp)?;
+        let raw = GuardedWriter::new(f, job.bytes_per_sec);
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, raw);
+        write_states_to(&mut w, job.fingerprint, &[&job.state])?;
+        w.flush()?;
+        let raw = w.into_inner().map_err(|e| e.into_error())?;
+        raw.finish()?;
+        std::fs::rename(&tmp, &job.path)?;
+        evict_prompt_cache(dir, job.max_bytes, job.max_entries)
+    })();
+    if run.is_err() { let _ = std::fs::remove_file(&tmp); }
+    run
+}
+
+fn prompt_cache_writer(rx: Receiver<PromptCacheJob>) {
+    while let Ok(job) = rx.recv() {
+        if let Err(e) = write_prompt_cache_job(job) {
+            crate::say!("warning: prompt cache writer: {e:#}");
+        }
+    }
+}
+
+fn write_states_to<W: std::io::Write>(w: &mut W, fingerprint: u64, entries: &[&Parked]) -> anyhow::Result<()> {
+    w.write_all(b"STRATAPC")?;
+    w.write_all(&1u32.to_le_bytes())?;
+    w.write_all(&fingerprint.to_le_bytes())?;
+    w.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for pk in entries {
+        w.write_all(&pk.owner.to_le_bytes())?;
+        w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
+        for &id in &pk.ids { w.write_all(&id.to_le_bytes())?; }
+        w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
+        for part in &pk.parts {
+            w.write_all(&part.ple_prev[0].to_le_bytes())?;
+            w.write_all(&part.ple_prev[1].to_le_bytes())?;
+            w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
+            for s in &part.slot {
+                w.write_all(&(s.len() as u64).to_le_bytes())?;
+                w.write_all(s)?;
+            }
+            w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
+            for k in &part.kv {
+                w.write_all(&(k.len() as u64).to_le_bytes())?;
+                w.write_all(k)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Standalone EAGLE3 1-layer GPU weights and scratch buffers.
@@ -645,11 +822,17 @@ type Stash = (Vec<Vec<u8>>, usize, [i64; 2], Vec<u32>);
 pub const SNAP_MAX: usize = 16;
 pub const SNAP_STRIDE: usize = 4;
 
+/// Loaded control vector (--cvec-mode project): one unit direction per steered layer.
+struct Cvec { dir: GpuTensor, first: usize, last: usize, scale: f32 }
+impl Cvec { fn covers(&self, il: usize) -> bool { il >= self.first && il <= self.last }
+            fn on(&self, il: usize) -> u32 { self.covers(il) as u32 } }
+
 #[derive(Clone, Copy)]
 struct PfAuto { min: usize, max: usize }
 
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    cvec: Option<Cvec>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -706,7 +889,7 @@ pub struct GpuModel<'a> {
     /// conversation) restarts from it.
     sys: Option<Stash>,
     /// Saved states that a request with another history replaced, most recent first (`park`).
-    parked: Vec<Parked>,
+    parked: Vec<Arc<Parked>>,
     /// Whose request `prefill_cached` serves (an API key's number): it reuses only states of the same owner, so one
     /// key cannot learn from the cached-token count or the response time what another key sent.
     pub owner: u64,
@@ -715,8 +898,15 @@ pub struct GpuModel<'a> {
     sys_owner: u64,
     /// Host memory for `parked`, in bytes (0 = keep none).
     pub cache_ram: usize,
-    /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
+    /// Optional disk directory for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    /// True when `prompt_cache_path` is a directory with one file per state; false for a legacy single file.
+    prompt_cache_dir: bool,
+    /// State file paths already queued/written, by state key. A missing file is retried.
+    prompt_cache_max_bytes: u64,
+    prompt_cache_max_entries: usize,
+    prompt_cache_bytes_per_sec: u64,
+    prompt_cache_tx: Option<SyncSender<PromptCacheJob>>,
     ctx: usize,
     pub pos: usize,
     pub cache: Option<ExpertCache>,
@@ -1717,16 +1907,25 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let mtp = mtp_head;
+        let cvec = load_cvec(&*gpu, m)?;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, cvec, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_dir: false, prompt_cache_max_bytes: 2 << 30, prompt_cache_max_entries: 4, prompt_cache_bytes_per_sec: 64 << 20, prompt_cache_tx: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+    }
+
+    /// Apply the loaded control vector to residual stacks `r` (stride hc*n_embd) for `layer`.
+    fn cvec_apply(&self, r: u64, layer: usize, nt: usize) -> anyhow::Result<()> {
+        let Some(cv) = &self.cvec else { return Ok(()) };
+        if !cv.covers(layer) { return Ok(()) }
+        let (c, g) = (&self.m.cfg, &self.gpu);
+        g.cvec_project(r, cv.dir.ptr, layer - cv.first, c.n_embd, c.hc_n, nt, cv.scale, cv.on(layer))
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1929,8 +2128,8 @@ impl<'a> GpuModel<'a> {
         let mut q = self.parts();
         parts.iter().all(|c| {
             let Some(m) = q.next() else { return false };
-            let (slot, kv) = (m.slot(), m.kv_bufs());
-            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(b, d)| b.len() == d.len())
+            let (slot, kv) = (m.slot_lens(), m.kv_bufs());
+            slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
                 && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
         })
     }
@@ -2874,6 +3073,14 @@ impl<'a> GpuModel<'a> {
         v
     }
 
+    /// The lengths of `slot`'s buffers. A model that has not saved a state yet has no `saved` buffers (`save_state`
+    /// allocates them), so they count as `alloc_saved` will size them: a model just loaded then knows that a state
+    /// read from a prompt cache file fits it, as it will once `unpark` has made the buffers.
+    fn slot_lens(&self) -> Vec<usize> {
+        saved_lens(&self.layers).flat_map(|(c, s)| [c, s])
+            .chain(self.slot()[2 * self.saved.len()..].iter().map(|b| b.len())).collect()
+    }
+
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt). A slot with a sliding
     /// window stashes nothing, as `snapshot_saved` parks nothing: its K/V rows are not the positions of `ids`.
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
@@ -2944,15 +3151,18 @@ impl<'a> GpuModel<'a> {
         Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
     }
 
-    fn insert_parked(&mut self, mut pk: Parked) {
+    fn insert_parked(&mut self, pk: impl Into<Arc<Parked>>) {
+        let mut pk: Arc<Parked> = pk.into();
         // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
         // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
         // with it, which a later text prompt can still use.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
+        if self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids) {
+            Arc::make_mut(&mut pk).sys = true;
+        }
         self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
-        let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
+        let (mut dropped, mut total) = (0, self.parked.iter().map(|p| p.bytes()).sum::<usize>());
         while total > self.cache_ram {
             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
         }
@@ -3017,16 +3227,102 @@ impl<'a> GpuModel<'a> {
         h.finish()
     }
 
-    /// Save up to 4 most recent `Parked` states to `self.prompt_cache_path` atomically.
-    pub fn save_prompt_cache(&self) -> anyhow::Result<()> {
-        let Some(path) = &self.prompt_cache_path else { return Ok(()) };
+    /// Queue new parked states to the guarded background writer. The writer owns no state copies: parked states
+    /// are shared by `Arc`, so this documents no GB-sized duplication and never blocks the request on disk.
+    pub fn save_prompt_cache(&mut self) -> anyhow::Result<()> {
+        let Some(path) = self.prompt_cache_path.clone() else { return Ok(()) };
         if self.parked.is_empty() { return Ok(()) }
-        self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>())
+        let fingerprint = self.prompt_cache_fingerprint();
+        if !self.prompt_cache_dir {
+            // Preserve the legacy single-file format for users who passed a file path.
+            let mut entries: Vec<&Parked> = Vec::new();
+            let mut bytes = 0u64;
+            for pk in &self.parked {
+                let n = pk.bytes() as u64;
+                if entries.len() >= self.prompt_cache_max_entries || bytes.saturating_add(n) > self.prompt_cache_max_bytes { break; }
+                bytes += n;
+                entries.push(&**pk);
+            }
+            if entries.is_empty() { return Ok(()) }
+            return self.write_states(&path, &entries);
+        }
+        let Some(tx) = self.prompt_cache_tx.as_ref() else { return Ok(()) };
+        // A bounded writer queue is the backpressure: if the writer is still streaming a prior state, the next
+        // request skips persistence instead of piling another GB into memory or disk.
+        let states: Vec<_> = self.parked.iter().cloned().collect();
+        for pk in states {
+            let key = prompt_cache_key(&pk, fingerprint);
+            let file = prompt_cache_file(&path, key);
+            if file.exists() { continue; }
+            let bytes = pk.bytes() as u64;
+            if bytes > self.prompt_cache_max_bytes { continue; }
+            let job = PromptCacheJob {
+                path: file.clone(),
+                state: Arc::clone(&pk),
+                fingerprint,
+                bytes_per_sec: self.prompt_cache_bytes_per_sec,
+                max_bytes: self.prompt_cache_max_bytes,
+                max_entries: self.prompt_cache_max_entries,
+            };
+            match tx.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn start_prompt_cache_writer(&mut self) {
+        if self.prompt_cache_tx.is_some() { return; }
+        let (tx, rx) = sync_channel(1);
+        match std::thread::Builder::new().name("prompt-cache-writer".into())
+            .spawn(move || prompt_cache_writer(rx))
+        {
+            Ok(_) => self.prompt_cache_tx = Some(tx),
+            Err(e) => crate::say!("warning: could not start prompt-cache writer: {e:#}"),
+        }
+    }
+
+    fn load_prompt_cache_dir(&mut self, path: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(path)?;
+        // A .tmp file is a writer or process that did not finish; it is not a cache state.
+        for e in std::fs::read_dir(path)? {
+            let p = e?.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("tmp") { let _ = std::fs::remove_file(p); }
+        }
+        evict_prompt_cache(path, self.prompt_cache_max_bytes, self.prompt_cache_max_entries)?;
+        let mut files = vec![];
+        for e in std::fs::read_dir(path)? {
+            let e = e?;
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("pc") { continue; }
+            files.push((e.metadata()?.modified().unwrap_or(SystemTime::UNIX_EPOCH), p));
+        }
+        files.sort_by_key(|x| x.0);
+        let (mut total_toks, mut total_bytes) = (0usize, 0usize);
+        for (_, file) in files {
+            match self.read_states(&file) {
+                Ok(loaded) => for pk in loaded {
+                    total_toks += pk.ids.len();
+                    total_bytes += pk.bytes();
+                    self.insert_parked(pk);
+                },
+                Err(e) => crate::say!("warning: skipping prompt cache {}: {e:#}", file.display()),
+            }
+        }
+        evict_prompt_cache(path, self.prompt_cache_max_bytes, self.prompt_cache_max_entries)?;
+        self.start_prompt_cache_writer();
+        if !self.parked.is_empty() {
+            crate::say!(
+                "warm start: loaded {} cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}",
+                self.parked.len(), total_bytes as f64 / 1048576.0, path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Write `entries` to `path` (a temporary file renamed over it), in the format `read_states` reads.
     fn write_states(&self, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
-        use std::io::Write;
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
@@ -3035,32 +3331,7 @@ impl<'a> GpuModel<'a> {
         let tmp = std::path::PathBuf::from(tmp);
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        w.write_all(b"STRATAPC")?;
-        w.write_all(&1u32.to_le_bytes())?;
-        w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
-        w.write_all(&(entries.len() as u32).to_le_bytes())?;
-        for pk in entries {
-            w.write_all(&pk.owner.to_le_bytes())?;
-            w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
-            for &id in &pk.ids {
-                w.write_all(&id.to_le_bytes())?;
-            }
-            w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
-            for part in &pk.parts {
-                w.write_all(&part.ple_prev[0].to_le_bytes())?;
-                w.write_all(&part.ple_prev[1].to_le_bytes())?;
-                w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
-                for s in &part.slot {
-                    w.write_all(&(s.len() as u64).to_le_bytes())?;
-                    w.write_all(s)?;
-                }
-                w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
-                for k in &part.kv {
-                    w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
-                }
-            }
-        }
+        write_states_to(&mut w, self.prompt_cache_fingerprint(), entries)?;
         w.flush()?;
         drop(w);
         std::fs::rename(&tmp, path)?;
@@ -3068,38 +3339,30 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
+    /// New caches are directories of per-state files; a legacy single file is loaded and still rewritten as one file.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
-        ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
-        ensure!(!path.is_dir(), "{}: is a directory", path.display());
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && parent.exists()
-            && !parent.is_dir()
-        {
-            bail!("{}: parent path {} is not a directory", path.display(), parent.display());
-        }
-        if !path.exists() {
-            self.prompt_cache_path = Some(path.to_path_buf());
+        self.prompt_cache_path = Some(path.to_path_buf());
+        self.prompt_cache_max_bytes = env_usize("STRATA_PROMPT_CACHE_MAX_MB").unwrap_or(2048) as u64 * 1048576;
+        self.prompt_cache_max_entries = env_usize("STRATA_PROMPT_CACHE_MAX_ENTRIES").unwrap_or(4).max(1);
+        self.prompt_cache_bytes_per_sec = env_usize("STRATA_PROMPT_CACHE_MBPS").unwrap_or(64).max(1) as u64 * 1048576;
+        if path.is_file() {
+            self.prompt_cache_dir = false;
+            let loaded = self.read_states(path)?;
+            let mut total_toks = 0usize;
+            let mut total_bytes = 0usize;
+            for pk in loaded.into_iter().rev() {
+                total_toks += pk.ids.len();
+                total_bytes += pk.bytes();
+                self.insert_parked(pk);
+            }
+            if !self.parked.is_empty() {
+                crate::say!("warm start: loaded {} legacy cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}; use a directory path for streaming writes",
+                    self.parked.len(), total_bytes as f64 / 1048576.0, path.display());
+            }
             return Ok(());
         }
-        let loaded = self.read_states(path)?;
-        self.prompt_cache_path = Some(path.to_path_buf());
-        let mut total_toks = 0usize;
-        let mut total_bytes = 0usize;
-        for pk in loaded.into_iter().rev() {
-            total_toks += pk.ids.len();
-            total_bytes += pk.bytes();
-            self.insert_parked(pk);
-        }
-        if !self.parked.is_empty() {
-            crate::say!(
-                "warm start: loaded {} cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}",
-                self.parked.len(),
-                total_bytes as f64 / 1048576.0,
-                path.display()
-            );
-        }
-        Ok(())
+        self.prompt_cache_dir = true;
+        self.load_prompt_cache_dir(path)
     }
 
     /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
@@ -3213,7 +3476,7 @@ impl<'a> GpuModel<'a> {
         self.use_slot(s);
         pk.owner = owner;
         let n = pk.ids.len();
-        self.parked.insert(0, pk);
+        self.parked.insert(0, Arc::new(pk));
         if let Err(e) = self.unpark(0) { self.reset()?; return Err(e); }
         // The history the saved state continues (`save_slot`) becomes the stash: its KV rows are in place. An
         // older stash is gone with the KV rows it named.
@@ -3251,7 +3514,7 @@ impl<'a> GpuModel<'a> {
         // A state read from a file must fit the buffers it goes to.
         ensure!(self.parts_fit(&p.parts, p.ids.len()), "saved state does not fit this model's buffers");
         let mut q = Some(&mut *self);
-        for c in p.parts {
+        for c in &p.parts {
             let Some(m) = q else { break };
             for (b, d) in m.slot().iter().zip(&c.slot) { m.gpu.put(d, b, 0)?; }
             for ((b, _), d) in m.kv_bufs().iter().zip(&c.kv) { m.gpu.put(d, b, 0)?; }
@@ -3441,8 +3704,10 @@ impl<'a> GpuModel<'a> {
             if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
             Ok(())
         };
+        g.prof_reset_step();
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
+            g.prof_layer(il as u32);
             if from != Some(il) {
                 if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -3456,7 +3721,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), false)?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -4489,7 +4754,7 @@ impl<'a> GpuModel<'a> {
         // Fast path: every expert of the draft layer is resident, so nothing can miss and there is nothing to record
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
-            self.hits += c.n_expert_used * nt;
+            self.hits += c.n_expert_used;  // the last row's: the rows before it stop at their K and V (`mtp_forward`)
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
             let r = w.routing(c.n_layer);
@@ -4593,8 +4858,14 @@ impl<'a> GpuModel<'a> {
                 self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
             }
         }
-        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume)?;
-        if res != 0 { g.add(x, res, nt * ne)?; }
+        // Only the last row is read: by the head below, and by `spec_step` as the next draft's hidden state. The rows
+        // before it are accepted tokens the head had not seen, and all its cache needs of them is their K and V
+        // (one layer, so no later row reads their attention or FFN output). At 229K the dense attention they skip is
+        // about half of a three-row call's time.
+        let (xl, sl) = (x + 4 * ((nt - 1) * d) as u64, h.step_buf.addr() + 8 * (nt - 1) as u64);
+        if nt > 1 && !resume { self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), None, nt - 1, 0, gq, false, true)?; }
+        let res = self.layer(c.n_layer, &h.layer, xl, sl, h.worker.as_ref(), 1, 0, gq, resume, false)?;
+        if res != 0 { g.add(xl, res, ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
             if short_on {
@@ -4633,8 +4904,9 @@ impl<'a> GpuModel<'a> {
     /// One decoder block on `nt` tokens at `x` (rows of n_embd); `step` points at [position, worker seq] per token.
     /// One layer on x, after adding `res` (the previous layer's pending FFN output, or 0) to it. Returns this
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
-    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+    /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`). `kv_only` (an attention
+    /// layer, one sequence): stop once the rows' K and V are in the cache.
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, kv_only: bool) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -4680,11 +4952,16 @@ impl<'a> GpuModel<'a> {
             // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
             // something else reads the stacks first.
             let pend = self.hc_pend.take();
+            // The deferred write is layer il-1's (the previous forward's last layer at il == 0): steer it before
+            // anything reads the stacks, and keep the write unfused in that case.
+            let pend_layer = if il == 0 { c.n_layer.saturating_sub(1) } else { il - 1 };
+            let steer = pend != 0 && self.cvec.as_ref().is_some_and(|cv| cv.covers(pend_layer));
             let pre = (pend != 0).then_some((pend, true));
-            if pre.is_some() && (l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
+            if pre.is_some() && (steer || l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
+                if steer { self.cvec_apply(x, pend_layer, nt)?; }
             }
-            let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
+            let pre = pre.filter(|_| !steer && l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
             if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
@@ -4893,6 +5170,7 @@ impl<'a> GpuModel<'a> {
                         }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
+                    if kv_only { return Ok(0) }
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
@@ -5733,4 +6011,36 @@ mod tests {
 /// memory the GPU reads over PCIe), freeing VRAM for a longer context. `all` = every layer.
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
     if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
+}
+
+
+/// Load a control-vector GGUF for `--cvec-mode project` from the environment (bring-up wiring):
+/// STRATA_CVEC=file, STRATA_CVEC_SCALE (default 1.0), STRATA_CVEC_RANGE "first last" (default 1..n_layer-1).
+fn load_cvec(gpu: &dyn Backend, m: &Model) -> anyhow::Result<Option<Cvec>> {
+    let Ok(path) = std::env::var("STRATA_CVEC") else { return Ok(None) };
+    let path = std::path::PathBuf::from(path);
+    let scale: f32 = std::env::var("STRATA_CVEC_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (first, last) = match std::env::var("STRATA_CVEC_RANGE").ok().and_then(|v| {
+        let mut it = v.split_whitespace();
+        Some((it.next()?.parse::<usize>().ok()?, it.next()?.parse::<usize>().ok()?))
+    }) {
+        Some(r) => r,
+        None => (1, m.cfg.n_layer.saturating_sub(1)),
+    };
+    anyhow::ensure!(first <= last && last < m.cfg.n_layer, "STRATA_CVEC_RANGE {first} {last} outside 0..{} layers", m.cfg.n_layer);
+    let g = crate::gguf::Gguf::open(&path).with_context(|| format!("control vector {}", path.display()))?;
+    let n = m.cfg.n_embd;
+    let count = last - first + 1;
+    let mut bytes = Vec::with_capacity(count * n * 4);
+    for il in first..=last {
+        let t = g.tensors.get(&format!("direction.{il}"))
+            .with_context(|| format!("control vector {}: no direction.{il}", path.display()))?;
+        anyhow::ensure!(t.ty == 0 && t.dims.len() == 1 && t.dims[0] as usize == n,
+            "control vector direction.{il}: type {} dims {:?}, expected F32[{n}]", t.ty, t.dims);
+        bytes.extend_from_slice(g.bytes(t));
+    }
+    let t = crate::weights::Tensor { ty: crate::quant::GgmlType::F32, cols: n, rows: count, data: &bytes, scale: 1.0 };
+    let dir = gpu.upload(&t)?;
+    crate::say!("control vector: {} directions, layers {}..{}, scale {scale}", count, first, last);
+    Ok(Some(Cvec { dir, first, last, scale }))
 }

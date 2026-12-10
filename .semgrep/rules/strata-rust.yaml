@@ -1,0 +1,55 @@
+rules:
+  - id: strata-prompt-cache-key-shape
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      prompt_cache_key must hash the parked state's shape (parts, slot sizes,
+      KV row width). Hashing only owner/ids/sys lets states from different
+      KV or slot layouts collide on disk.
+    patterns:
+      - pattern-regex: 'fn prompt_cache_key\([^}]*pk\.owner\.hash(?![\s\S]*?pk\.parts\.len\(\)\.hash)'
+    metadata:
+      category: correctness
+      references:
+        - https://github.com/kiran-plasma-ai/RustingStrata/pull/336
+
+  - id: strata-prompt-cache-tmp-cleanup
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      A prompt-cache temp file must be removed on write, sync, rename or
+      eviction failure. Leaving its .tmp file behind bypasses eviction and
+      accumulates unbounded dead state.
+    patterns:
+      - pattern-regex: 'std::fs::rename\(&tmp, &job\.path\)\?(?![\s\S]*?std::fs::remove_file\(&tmp\))'
+    metadata:
+      category: correctness
+      references:
+        - https://github.com/kiran-plasma-ai/RustingStrata/pull/336
+
+  - id: strata-stats-direct-idle
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Reset live stats with Stats::finish_request(); setting state directly
+      leaves live prompt/token/prefill fields stale after a model becomes idle.
+    patterns:
+      - pattern: |
+          if st.busy == 0 { st.state = "idle"; }
+    metadata:
+      category: correctness
+      references:
+        - https://github.com/kiran-plasma-ai/RustingStrata/pull/309
+
+  - id: strata-cache-permanent-seen
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Do not reintroduce a permanent prompt_cache_seen map. A state whose
+      write or rename failed must be retried; use file existence/retry state.
+    patterns:
+      - pattern-regex: 'prompt_cache_seen:\s*HashMap<u64,\s*PathBuf>'
+    metadata:
+      category: correctness
+      references:
+        - https://github.com/kiran-plasma-ai/RustingStrata/pull/336

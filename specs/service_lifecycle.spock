@@ -1,0 +1,111 @@
+// Mirrors the single-slot request lifecycle in src/serve.rs: Stats.state is
+// idle, loading, reading (prefill), or generating (decode), and live_prompt_read
+// advances only while reading. The model is deliberately small: two waiting
+// requests and a three-token prompt.
+
+type Phase = | Idle | Loading | Reading | Generating
+
+struct State {
+    phase: Phase,
+    waiting: 0..=2,
+    busy: 0..=1,
+    live_prompt: 0..=3,
+    live_read: 0..=3,
+}
+
+impl State {
+    action init() -> State {
+        State { phase: Idle, waiting: 0, busy: 0, live_prompt: 0, live_read: 0 }
+    }
+
+    action two_waiting() -> State {
+        State { phase: Idle, waiting: 2, busy: 0, live_prompt: 0, live_read: 0 }
+    }
+
+    action arrive(self) -> State {
+        require self.waiting < 2;
+        Self { ..self, waiting: self.waiting + 1 }
+    }
+
+    action load_start(self) -> State {
+        require self.phase == Idle;
+        Self { ..self, phase: Loading }
+    }
+
+    action load_done(self) -> State {
+        require self.phase == Loading;
+        Self { ..self, phase: Idle }
+    }
+
+    action start(self) -> State {
+        require self.phase == Idle;
+        require self.waiting > 0;
+        Self {
+            ..self,
+            phase: Reading,
+            waiting: self.waiting - 1,
+            busy: 1,
+            live_prompt: 3,
+            live_read: 0,
+        }
+    }
+
+    action read(self) -> State {
+        require self.phase == Reading;
+        require self.live_read < self.live_prompt;
+        let next = self.live_read + 1;
+        if next == self.live_prompt {
+            Self { ..self, live_read: next, phase: Generating }
+        } else {
+            Self { ..self, live_read: next }
+        }
+    }
+
+    action finish(self) -> State {
+        require self.phase == Generating;
+        Self { ..self, phase: Idle, busy: 0, live_prompt: 0, live_read: 0 }
+    }
+
+    action serve(self) -> State {
+        any { self.start(), self.read(), self.finish() }
+    }
+
+    action next(self) -> State {
+        any {
+            self.arrive(),
+            self.load_start(),
+            self.load_done(),
+            self.start(),
+            self.read(),
+            self.finish(),
+        }
+    }
+
+    fn state_fields_agree(self) -> Bool {
+        match self.phase {
+            Idle => self.busy == 0 && self.live_prompt == 0 && self.live_read == 0,
+            Loading => self.busy == 0 && self.live_prompt == 0 && self.live_read == 0,
+            Reading => self.busy == 1 && self.live_prompt == 3 && self.live_read < 3,
+            Generating => self.busy == 1 && self.live_prompt == 3 && self.live_read == 3,
+        }
+    }
+
+    fn done() -> Temporal {
+        eventually(|s: State| s.phase == Idle && s.waiting == 0)
+    }
+}
+
+model service {
+    init = State::init;
+    next = State::next;
+    invariants = [State::state_fields_agree];
+    deadlock = false;
+}
+
+model drain {
+    init = State::two_waiting;
+    next = State::serve;
+    properties = [State::done];
+    fairness = [weakly_fair(|s: State| s.serve())];
+    deadlock = false;
+}

@@ -1,0 +1,58 @@
+// Trace model for the RustingStrata Stats lifecycle. Actions are named after
+// the Stats methods; state fields are the public live fields that method
+// changes (phase, live_prompt, live_read).
+
+type TracePhase = | Idle | Loading | Reading | Generating
+
+struct StatsState {
+    phase: TracePhase,
+    live_prompt: 0..=3,
+    live_read: 0..=3,
+}
+
+impl StatsState {
+    action init() -> StatsState {
+        StatsState { phase: Idle, live_prompt: 0, live_read: 0 }
+    }
+
+    action load(self) -> StatsState {
+        require self.phase == Idle;
+        StatsState { phase: Loading, live_prompt: 0, live_read: 0 }
+    }
+
+    action load_done(self) -> StatsState {
+        require self.phase == Loading;
+        StatsState { phase: Idle, live_prompt: 0, live_read: 0 }
+    }
+
+    action start_prefill(self) -> StatsState {
+        require self.phase == Idle;
+        StatsState { phase: Reading, live_prompt: 3, live_read: 0 }
+    }
+
+    action finish_prefill(self) -> StatsState {
+        require self.phase == Reading;
+        StatsState { phase: Generating, live_prompt: 3, live_read: 3 }
+    }
+
+    action finish_request(self) -> StatsState {
+        require self.phase == Generating;
+        StatsState { phase: Idle, live_prompt: 0, live_read: 0 }
+    }
+
+    action next(self) -> StatsState {
+        any {
+            self.load(),
+            self.load_done(),
+            self.start_prefill(),
+            self.finish_prefill(),
+            self.finish_request(),
+        }
+    }
+}
+
+model stats_trace {
+    init = StatsState::init;
+    next = StatsState::next;
+    deadlock = false;
+}

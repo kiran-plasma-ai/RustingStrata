@@ -455,7 +455,13 @@ impl GpuModel<'_> {
         self.kv_need(self.cur, self.pos + n)?;
         let emb: Vec<f32> = embs[..n].iter().flat_map(|x| x.repeat(c.hc_n.max(1))).collect();
         let pe: Vec<f32> = if self.ple_ring.is_some() {
-            ids[..n].iter().flat_map(|&tk| self.m.ple_embed(&mut self.ple_prev, tk)).collect()
+            // Gather the chunk directly into the PLE buffer. A WILLNEED pass over ~16 rows/token costs more than the
+            // gather itself on a long prompt (and can evict model pages), so let the table faults happen per row.
+            let mut rows: Vec<u64> = Vec::with_capacity(n * 16);
+            for &tk in &ids[..n] { rows.extend(self.m.ple_rows(&mut self.ple_prev, tk)); }
+            let mut pe = vec![0f32; rows.len() * self.m.cfg.n_embd_ple];
+            self.m.ple_read(&rows, &mut pe);
+            pe
         } else {
             vec![]
         };
@@ -645,7 +651,7 @@ impl GpuModel<'_> {
             reused.push(n);
         }
         // The attention partials hold `cap` rows at ATT_SPLITS splits; short prompts need fewer splits a row.
-        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, ATT_SPLITS);
+        let splits = jobs.iter().map(|j| j.2.len()).max().unwrap().div_ceil(256).clamp(1, 32);
         let (mut out, mut first) = (vec![], true);
         for (p, rows) in phases.iter().enumerate() {
             for ch in rows.chunks(max.min(cap * ATT_SPLITS / splits)) {
@@ -849,7 +855,9 @@ impl GpuModel<'_> {
                 Ok(())
             })
         };
+        g.prof_reset_step();
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            g.prof_layer(il as u32);
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -1496,7 +1504,10 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?;
+                        if self.cvec.is_some() { self.cvec_apply(x, il, t)?; }
+                    }
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;

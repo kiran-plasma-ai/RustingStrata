@@ -1,0 +1,54 @@
+name: semgrep
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:1.188.0
+    env:
+      SEMGREP_ENABLE_VERSION_CHECK: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate project rules
+        run: semgrep --validate --config .semgrep/rules/strata-rust.yaml
+
+      - name: Test project rules
+        run: semgrep --test --config .semgrep/rules .semgrep/tests
+
+      - name: Scan allowed fixtures
+        run: >-
+          semgrep scan
+          --config .semgrep/rules/strata-rust.yaml
+          --metrics off --disable-version-check --error
+          .semgrep/tests-allowed
+
+      - name: Diff-aware scan
+        shell: bash
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE" ]; then BASE="${{ github.event.before }}"; fi
+          ARGS=(
+            --config .semgrep/rules/strata-rust.yaml
+            --config p/default
+            --config p/security-audit
+            --metrics off
+            --disable-version-check
+            --severity ERROR
+            --error
+          )
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            ARGS+=(--baseline-commit "$BASE")
+          fi
+          semgrep scan "${ARGS[@]}"

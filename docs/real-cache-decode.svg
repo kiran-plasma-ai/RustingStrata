@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <rect width="1280" height="640" fill="#0d1117"/>
+  <rect x="0" y="0" width="1280" height="6" fill="#ff7a45"/>
+  <text x="64" y="76" fill="#f0f6fc" font-family="DejaVu Sans, Arial, sans-serif" font-size="36" font-weight="700">RustingStrata</text>
+  <text x="64" y="104" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="17">real traffic, not a synthetic cold-cache benchmark</text>
+  <text x="64" y="150" fill="#f0f6fc" font-family="DejaVu Sans, Arial, sans-serif" font-size="20">Qwen4-35B-A3B · RX 6800 XT 16 GB · 128K context · MTP4 · q4 KV</text>
+
+  <rect x="64" y="190" width="520" height="176" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="92" y="230" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="15">MEDIAN DECODE · 936 ORGANIC REQUESTS</text>
+  <text x="92" y="318" fill="#ff7a45" font-family="DejaVu Sans, Arial, sans-serif" font-size="76" font-weight="700">152.5</text>
+  <text x="322" y="318" fill="#f0f6fc" font-family="DejaVu Sans, Arial, sans-serif" font-size="24">tok/s</text>
+  <text x="92" y="348" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="15">98.7% prompt-cache share · 0.97 s median TTFT</text>
+
+  <rect x="608" y="190" width="608" height="176" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="636" y="230" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="15">WHY THE SYNTHETIC BENCH UNDERSTATES DECODE</text>
+  <text x="636" y="270" fill="#f0f6fc" font-family="DejaVu Sans, Arial, sans-serif" font-size="19">llm-visuals bench: no prompt cache, fixed 256-token generations</text>
+  <text x="636" y="300" fill="#f0f6fc" font-family="DejaVu Sans, Arial, sans-serif" font-size="19">real traffic: ~98.7% prefix cache, shorter replies</text>
+  <text x="636" y="338" fill="#ff7a45" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" font-weight="700">73–89 tok/s synthetic  vs  152.5 tok/s real median</text>
+
+  <text x="64" y="415" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="15">MEDIAN DECODE BY HOUR</text>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="14" fill="#8b949e">
+    <text x="64" y="600">13:26–16:16</text>
+    <text x="64" y="622">0 misses / 10,496 experts resident</text>
+  </g>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="16" fill="#f0f6fc">
+    <text x="180" y="570" text-anchor="middle">13h</text>
+    <text x="400" y="570" text-anchor="middle">14h</text>
+    <text x="620" y="570" text-anchor="middle">15h</text>
+  </g>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="18" font-weight="700" fill="#ff7a45">
+    <text x="180" y="545" text-anchor="middle">159.2</text>
+    <text x="400" y="545" text-anchor="middle">148.9</text>
+    <text x="620" y="545" text-anchor="middle">125.6</text>
+  </g>
+  <line x1="64" y1="585" x2="734" y2="585" stroke="#30363d"/>
+  <rect x="120" y="455" width="120" height="111" rx="6" fill="#ff7a45" opacity="0.82"/>
+  <rect x="340" y="470" width="120" height="96" rx="6" fill="#ff7a45" opacity="0.70"/>
+  <rect x="560" y="495" width="120" height="71" rx="6" fill="#ff7a45" opacity="0.58"/>
+
+  <rect x="800" y="415" width="416" height="170" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="828" y="450" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="15">MEDIAN DECODE BY CONTEXT</text>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="17" fill="#f0f6fc">
+    <text x="828" y="485">16K–32K</text><text x="1160" y="485" text-anchor="end" fill="#ff7a45" font-weight="700">160.0</text>
+    <text x="828" y="513">32K–64K</text><text x="1160" y="513" text-anchor="end" fill="#ff7a45" font-weight="700">151.3</text>
+    <text x="828" y="541">64K–100K</text><text x="1160" y="541" text-anchor="end" fill="#ff7a45" font-weight="700">152.8</text>
+    <text x="828" y="569">100K–200K</text><text x="1160" y="569" text-anchor="end" fill="#ff7a45" font-weight="700">147.4</text>
+  </g>
+
+  <text x="64" y="620" fill="#8b949e" font-family="DejaVu Sans, Arial, sans-serif" font-size="14">Source: llm-visuals SQLite requests table · Qwen4-35B-A3B UD-IQ2_S · 2026-12-09</text>
+</svg>

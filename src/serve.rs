@@ -1633,6 +1633,7 @@ mod messages_tests {
 #[cfg(test)]
 mod stats_tests {
     use super::Stats;
+    use serde_json::json;
 
     /// `efforts` starts empty and stays out of the `GET /api/stats` JSON, so the page's panel is unchanged.
     #[test]
@@ -1659,6 +1660,46 @@ mod stats_tests {
         s.live_tokens = 120;
         s.finish_request();
         assert_eq!((s.state, s.live_tokens, s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), ("idle", 0, 0, 0, 0.0));
+    }
+
+    /// The real Stats transitions must match the executable spock trace model.
+    #[test]
+    fn stats_transitions_match_spock_trace() {
+        fn phase(s: &Stats) -> &'static str {
+            match s.state {
+                "idle" => "Idle",
+                "loading" => "Loading",
+                "reading" => "Reading",
+                "generating" => "Generating",
+                other => panic!("unexpected Stats state {other}"),
+            }
+        }
+        fn view(s: &Stats) -> serde_json::Value {
+            json!({
+                "phase": phase(s),
+                "live_prompt": s.live_prompt,
+                "live_read": s.live_prompt_read,
+            })
+        }
+
+        let trace = spock_trace::Trace::new();
+        let mut s = Stats::default();
+        trace.init(view(&s));
+
+        s.unload(Some("m".into()));
+        trace.step("load", (), view(&s));
+        s.unload(None);
+        trace.step("load_done", (), view(&s));
+
+        s.start_prefill(3);
+        trace.step("start_prefill", (), view(&s));
+        s.finish_prefill(3, 1.0);
+        trace.step("finish_prefill", (), view(&s));
+        s.busy = 0;
+        s.finish_request();
+        trace.step("finish_request", (), view(&s));
+
+        spock_trace::check("specs/stats_trace.spock", Some("stats_trace"), &trace).unwrap();
     }
 
     /// Finishing one request under `--parallel` leaves the newest in-flight request's live fields alone.

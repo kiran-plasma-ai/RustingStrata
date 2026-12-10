@@ -133,10 +133,10 @@ struct Engine {
     /// Dynamic lookup cache file loaded at startup and updated/saved across requests.
     #[arg(long)]
     lookup_cache_dynamic: Option<PathBuf>,
-    /// Persistent disk cache file or directory for KV and recurrent prefix states (Warm Start across requests,
-    /// model switches and restarts). A directory stores one `<model>-<hash>.stratapc` file per model; a non-existent
-    /// directory path must end with `/`.
-    #[arg(long, value_name = "PATH")]
+    /// Persistent disk cache directory for KV and recurrent prefix states (Warm Start across requests and restarts).
+    /// `STRATA_PROMPT_CACHE_MAX_MB`, `STRATA_PROMPT_CACHE_MAX_ENTRIES` and `STRATA_PROMPT_CACHE_MBPS` bound and
+    /// throttle the streaming writer; `STRATA_PROMPT_CACHE` supplies the path when the flag is absent.
+    #[arg(long)]
     prompt_cache: Option<PathBuf>,
     /// Sampling temperature; 0 is greedy.
     #[arg(long, default_value_t = 0.0, value_parser = range(0.0, f32::MAX, false))]
@@ -642,9 +642,14 @@ impl Engine {
     }
 
     fn open_model(&mut self, path: &Path) -> anyhow::Result<Gguf> {
+        self.open_model_with_defer(path, false)
+    }
+
+    fn open_model_with_defer(&mut self, path: &Path, defer_preload: bool) -> anyhow::Result<Gguf> {
         let g = Gguf::open_with_moe_options(path, rusting_strata::gguf::MoeOptions {
             arena: self.arena, pin: self.pin, prefill_cpu: self.prefill_cpu,
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
+            defer_preload,
         })?;
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
         if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
@@ -1037,7 +1042,8 @@ impl Engine {
         settings(self, self.chunk(), mtp);
         g.short = short;
         g.cache_ram = self.cache_ram << 20;
-        if let Some(p) = &self.prompt_cache {
+        let prompt_cache = self.prompt_cache.clone().or_else(|| std::env::var_os("STRATA_PROMPT_CACHE").map(PathBuf::from));
+        if let Some(p) = &prompt_cache {
             if g.cache_ram == 0 {
                 g.cache_ram = 2048 << 20;
             }
@@ -5562,7 +5568,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         st.ram_cap = engine.ram_cap();
     }
     engine.own_calib(model);
-    let g = engine.open_model(model)?;
+    let g = engine.open_model_with_defer(model, rusting_strata::gguf::preload_defer_in_serve())?;
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
@@ -5598,6 +5604,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     if r.expert_bytes_per_token() > 0 {
         rusting_strata::serve::warm_up(&tok, |ids| if let Err(e) = r.prefill(ids).and_then(|_| r.reset()) { say!("warm-up: {e:#}") })?;
     }
+    // Start deferred page-cache preload now that GPU upload (and warm-up, unless STRATA_WARMUP=0) finished.
+    g.start_deferred_preload();
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
