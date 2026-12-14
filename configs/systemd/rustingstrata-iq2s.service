@@ -1,0 +1,53 @@
+[Unit]
+Description=RustingStrata server (Qwen4-35B-A3B Ora 2.6bpw + host KV + MTP4 + chunk4096, Vulkan, 128K, vision)
+After=network.target
+Conflicts=rustingstrata-uncensored.service llama-server-qwen4.service rustingstrata-inkling.service
+
+[Service]
+Type=simple
+Environment=STRATA_MTP_ADAPT=1
+Environment=STRATA_KV_HOST=all
+Environment=STRATA_NO_UPDATE_CHECK=1
+# Vulkan global queue priority (docs/AMD.md): yields the GPU to the desktop
+# compositor under contention while keeping full throughput when idle.
+# Driver falls back cleanly if VK_KHR_global_priority is unavailable.
+Environment=STRATA_VK_PRIORITY=low
+Environment=STRATA_PROMPT_CACHE_MAX_MB=2048
+Environment=STRATA_PROMPT_CACHE_MAX_ENTRIES=4
+Environment=STRATA_PROMPT_CACHE_MBPS=64
+# Suppress the per-chunk decode progress lines at the journal boundary;
+# the logfilter wrapper does the rest. Takes effect for new log records.
+LogFilterPatterns=~^\[[0-9:]+\] decode:
+ExecStart=%h/strata/tools/logfilter-serve.sh %h/strata/bin/rustingstrata serve \
+    --model /var/tmp/qwen4-ora-2.6bpw/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf \
+    --mmproj /var/tmp/qwen4-ora-2.6bpw/mmproj-Qwen4-35B-A3B-BF16.gguf \
+    --gpu --backend vulkan \
+    --ctx 131072 \
+    --kv q4 \
+    --chunk 4096 \
+    --mtp 4 \
+    --temp 1.0 \
+    --top-k 20 \
+    --top-p 0.95 \
+    --min-p 0.01 \
+    --presence-penalty 1.5 \
+    --repeat-penalty 1.0 \
+    --force-sampling \
+    --reasoning-effort high \
+    --thinking-budget 8192 \
+    --prompt-cache /var/tmp/rustingstrata/qwen4-ora26-prompt-cache \
+    --short 129 \
+    --vram-margin 1024 \
+    --alias qwen4-iq2s-rs \
+    --allowed-hosts host.docker.internal \
+    --addr 0.0.0.0:8882
+Slice=ai.slice
+OOMScoreAdjust=500
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
