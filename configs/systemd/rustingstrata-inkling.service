@@ -1,0 +1,51 @@
+[Unit]
+Description=RustingStrata server (Inkling-2-Mini-UD-Q3_K_XL + pi LoRA)
+After=network.target
+Conflicts=rustingstrata-iq2s.service llama-server-inkling.service
+
+[Service]
+Type=simple
+# Inkling 2 sizes its expert slabs after the prefill-chunk scratch: 2048 rows
+# cost ~1.1 GiB of VRAM and left only 13 expert-cache slots (36 tok/s decode at
+# 20K). 512 rows keeps 22-23 of 24 layers' experts in VRAM: decode 49.5 -> 61.9
+# tok/s at 512 and 36.3 -> 41.7 at 20K, prefill -3% (cached prompts) to -10%
+# (cold 20K). The engine clamps the chunk to this value.
+Environment=STRATA_DS_PF_TOKENS=512
+Environment=STRATA_NO_UPDATE_CHECK=1
+# Vulkan global queue priority (docs/AMD.md): yields the GPU to the desktop
+# compositor under contention while keeping full throughput when idle.
+# Driver falls back cleanly if VK_KHR_global_priority is unavailable.
+Environment=STRATA_VK_PRIORITY=low
+Environment=STRATA_PROMPT_CACHE_MAX_MB=2048
+Environment=STRATA_PROMPT_CACHE_MAX_ENTRIES=4
+Environment=STRATA_PROMPT_CACHE_MBPS=64
+# Suppress the per-chunk decode progress lines at the journal boundary;
+# the logfilter wrapper does the rest. Takes effect for new log records.
+LogFilterPatterns=~^\[[0-9:]+\] decode:
+# Inkling 2 sampling: the model's own defaults temp 1.0, top_p 1.0, top_k 0, min_p 0.0 (the GGUF carries these and
+# Unsloth recommends them). Do not carry over Qwen4's top_k 20 / top_p 0.95 / penalties / DRY / --force-sampling.
+# The pi LoRA adapter was trained at the template default reasoning effort high; a request can still override it.
+ExecStart=%h/strata/tools/logfilter-serve.sh %h/strata/bin/rustingstrata serve \
+    --model %h/models/inkling2/Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --lora %h/models/inkling2/Inkling-2-Mini-pi-adapted-lora-F16.gguf \
+    --mmproj %h/models/inkling2/mmproj-Inkling-2-Mini-Q8_0.gguf \
+    --gpu --backend vulkan \
+    --ctx 131072 \
+    --kv q4 \
+    --chunk 512 \
+    --reasoning-effort high \
+    --prompt-cache /var/tmp/rustingstrata/inkling-q3_k_xl-prompt-cache \
+    --vram-margin 1024 \
+    --alias inkling-q3_k_xl \
+    --allowed-hosts host.docker.internal \
+    --addr 0.0.0.0:8882
+Slice=ai.slice
+OOMScoreAdjust=500
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
