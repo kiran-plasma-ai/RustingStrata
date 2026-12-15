@@ -1,0 +1,36 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { I32 ids; F32 wts; I32 table; I32 slots; F32 wh; F32 h; MB mb; I32 step; uint nh; uint h_off; uint k; } p;
+
+// Inkling 2 expert pool lookup after ink_route: slots[j] = table[ids[j]] (-1 = CPU), wh[j] = weight on a hit else 0.
+// Routing goes to the host mailbox (words 32 + j, 32 + k + j, 32 + 2k + j); on a miss h is copied too and REQ (word 0)
+// is raised, else only SKIP (word 2). One workgroup; step[1] is the CPU worker's sequence number. CUDA: ink_slots.
+shared bool miss;
+void main() {
+    uint j = gl_LocalInvocationID.x, k = p.k;
+    if (j == 0) miss = false;
+    barrier();
+    if (j < k) {
+        int id = p.ids.v[j], s = p.table.v[id];
+        float w = p.wts.v[j];
+        p.slots.v[j] = s;
+        p.wh.v[j] = s >= 0 ? w : 0.0;
+        p.mb.v[32 + j] = uint(id);
+        p.mb.v[32 + k + j] = floatBitsToUint(w);
+        p.mb.v[32 + 2 * k + j] = uint(s);
+        if (s < 0) miss = true;
+    }
+    barrier();
+    if (j == 0) { p.mb.v[1] = 1; p.mb.v[8] = 0; }
+    uint seq = uint(p.step.v[1]);
+    if (!miss) {
+        if (j == 0) atomicStore(p.mb.v[2], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+        return;
+    }
+    for (uint i = j; i < p.nh; i += 256) p.mb.v[p.h_off + i] = floatBitsToUint(p.h.v[i]);
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+    if (j == 0) atomicStore(p.mb.v[0], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+}
