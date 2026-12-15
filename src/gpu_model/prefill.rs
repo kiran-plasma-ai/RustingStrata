@@ -1483,7 +1483,10 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?;
+                        if self.cvec.is_some() { self.cvec_apply(x, il, t)?; }
+                    }
                 }
             }
             pp.mark(&**g, pf_prof::MOE)?;
@@ -2101,7 +2104,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_rejects_directory_or_file_parent_without_binding_path() {
+    fn prompt_cache_accepts_directory_and_rejects_file_parent_without_binding_path() {
         let path = write_tiny_mtp_gguf("pc_dir_guard", 0);
         let gg = Gguf::open(&path.0).unwrap();
         let m = Model::load(&gg).unwrap();
@@ -2115,12 +2118,12 @@ mod tests {
         let mut gm = GpuModel::load(&m, StubBackend::new(), 32, 4, 0, 2).unwrap();
         gm.cache_ram = 1 << 20;
 
-        assert!(gm.load_prompt_cache(&dir).is_err(), "passing a directory directly must fail");
-        assert!(gm.prompt_cache_path.is_none(), "failed directory load must not bind prompt_cache_path");
-
         let under_file = file.join("model.stratapc");
         assert!(gm.load_prompt_cache(&under_file).is_err(), "passing a file as parent directory must fail");
         assert!(gm.prompt_cache_path.is_none(), "failed file-parent load must not bind prompt_cache_path");
+
+        gm.load_prompt_cache(&dir).expect("a directory is the streaming cache path");
+        assert!(gm.prompt_cache_path.is_some(), "directory load binds prompt_cache_path");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

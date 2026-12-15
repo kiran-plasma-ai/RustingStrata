@@ -58,6 +58,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
     ("hc_silu", include_bytes!("spv/hc_silu.spv")),
+    ("cvec_project", include_bytes!("spv/cvec_project.spv")),
     ("hc_write", include_bytes!("spv/hc_write.spv")),
     ("ink_attn", include_bytes!("spv/ink_attn.spv")),
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
@@ -2034,6 +2035,9 @@ impl Backend for Vk {
     }
     fn hc_write(&self, r: u64, out: u64, inj: u64, n: usize, hc: usize, nt: usize, clear: bool) -> anyhow::Result<()> {
         self.run("hc_write", &[], [n.div_ceil(256), nt, 1], &[&r, &out, &inj, &(n as u32), &(hc as u32), &(clear as u32)])
+    }
+    fn cvec_project(&self, r: u64, dir: u64, layer: usize, n: usize, hc: usize, nt: usize, scale: f32, on: u32) -> anyhow::Result<()> {
+        self.run("cvec_project", &[], [hc, nt, 1], &[&r, &dir, &(n as u32), &(hc as u32), &(layer as u32), &on, &scale])
     }
     fn ple_gate(&self, key: u64, query: u64, value: u64, gated: u64, n: usize, hc: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ple_gate", &[], [hc, nt, 1], &[&key, &query, &value, &gated, &(n as u32)])

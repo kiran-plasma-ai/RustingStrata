@@ -939,8 +939,14 @@ pub const SNAP_STRIDE: usize = 4;
 #[derive(Clone, Copy)]
 struct PfAuto { min: usize, max: usize }
 
+/// Loaded control vector (`--cvec-mode project`): one unit direction per steered layer.
+struct Cvec { dir: GpuTensor, first: usize, last: usize, scale: f32 }
+impl Cvec { fn covers(&self, il: usize) -> bool { il >= self.first && il <= self.last }
+            fn on(&self, il: usize) -> u32 { self.covers(il) as u32 } }
+
 pub struct GpuModel<'a> {
     m: &'a Model<'a>,
+    cvec: Option<Cvec>,
     /// `STRATA_KV_HOST` prefill: VRAM copies of one host layer's K and V cache (see `load_part`).
     kv_stage: Option<(Buf, Buf)>,
     pub gpu: Box<dyn Backend>,
@@ -2123,16 +2129,24 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let mtp = mtp_head;
+        let cvec = load_cvec(&*gpu, m)?;
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_dir: false, prompt_cache_max_bytes: 2 << 30, prompt_cache_max_entries: 4, prompt_cache_bytes_per_sec: 64 << 20, prompt_cache_tx: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, gpu, cvec, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, prompt_cache_dir: false, prompt_cache_max_bytes: 2 << 30, prompt_cache_max_entries: 4, prompt_cache_bytes_per_sec: 64 << 20, prompt_cache_tx: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+    }
+
+    /// Apply the loaded control vector to residual stacks `r` (stride hc*n_embd) for `layer`.
+    fn cvec_apply(&self, r: u64, layer: usize, nt: usize) -> anyhow::Result<()> {
+        let Some(cv) = &self.cvec else { return Ok(()) };
+        let (c, g) = (&self.m.cfg, &self.gpu);
+        g.cvec_project(r, cv.dir.ptr, layer - cv.first, c.n_embd, c.hc_n, nt, cv.scale, cv.on(layer))
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -3655,28 +3669,45 @@ impl<'a> GpuModel<'a> {
         {
             bail!("{}: parent path {} is not a directory", path.display(), parent.display());
         }
-        self.prompt_cache_path = Some(path.to_path_buf());
-        self.prompt_cache_max_bytes = env_usize("STRATA_PROMPT_CACHE_MAX_MB").unwrap_or(2048) as u64 * 1048576;
-        self.prompt_cache_max_entries = env_usize("STRATA_PROMPT_CACHE_MAX_ENTRIES").unwrap_or(4).max(1);
-        self.prompt_cache_bytes_per_sec = env_usize("STRATA_PROMPT_CACHE_MBPS").unwrap_or(64).max(1) as u64 * 1048576;
-        if path.is_file() {
+        let max_bytes = env_usize("STRATA_PROMPT_CACHE_MAX_MB").unwrap_or(2048) as u64 * 1048576;
+        let max_entries = env_usize("STRATA_PROMPT_CACHE_MAX_ENTRIES").unwrap_or(4).max(1);
+        let bytes_per_sec = env_usize("STRATA_PROMPT_CACHE_MBPS").unwrap_or(64).max(1) as u64 * 1048576;
+        // Existing files and missing file-like paths (upstream's per-model `<name>-<hash>.stratapc`) keep the
+        // legacy single-file format; existing directories and extensionless new paths use streaming state files.
+        let legacy = path.is_file() || (!path.exists() && path.extension().is_some());
+        if legacy {
+            // Validate before binding so a failed load leaves the cache path unset (and any existing file untouched).
+            let loaded = if path.is_file() { Some(self.read_states(path)?) } else { None };
+            self.prompt_cache_path = Some(path.to_path_buf());
+            self.prompt_cache_max_bytes = max_bytes;
+            self.prompt_cache_max_entries = max_entries;
+            self.prompt_cache_bytes_per_sec = bytes_per_sec;
             self.prompt_cache_dir = false;
-            let loaded = self.read_states(path)?;
-            let mut total_toks = 0usize;
-            let mut total_bytes = 0usize;
-            for pk in loaded.into_iter().rev() {
-                total_toks += pk.ids.len();
-                total_bytes += pk.bytes();
-                self.insert_parked(pk);
-            }
-            if !self.parked.is_empty() {
-                crate::say!("warm start: loaded {} legacy cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}; use a directory path for streaming writes",
-                    self.parked.len(), total_bytes as f64 / 1048576.0, path.display());
+            if let Some(loaded) = loaded {
+                let mut total_toks = 0usize;
+                let mut total_bytes = 0usize;
+                for pk in loaded.into_iter().rev() {
+                    total_toks += pk.ids.len();
+                    total_bytes += pk.bytes();
+                    self.insert_parked(pk);
+                }
+                if !self.parked.is_empty() {
+                    crate::say!("warm start: loaded {} legacy cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}; use a directory path for streaming writes",
+                        self.parked.len(), total_bytes as f64 / 1048576.0, path.display());
+                }
             }
             return Ok(());
         }
+        self.prompt_cache_path = Some(path.to_path_buf());
+        self.prompt_cache_max_bytes = max_bytes;
+        self.prompt_cache_max_entries = max_entries;
+        self.prompt_cache_bytes_per_sec = bytes_per_sec;
         self.prompt_cache_dir = true;
-        self.load_prompt_cache_dir(path)
+        if let Err(e) = self.load_prompt_cache_dir(path) {
+            self.prompt_cache_path = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The states in a file of `write_states`; refused when this model's layout (or `--kv`) differs.
@@ -4045,7 +4076,11 @@ impl<'a> GpuModel<'a> {
         let flush = || -> anyhow::Result<()> {
             self.hc_defer.set(false);
             let pend = self.hc_pend.take();
-            if pend != 0 { g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?; }
+            if pend != 0 {
+                g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
+                let last = self.first + self.layers.len().saturating_sub(1);
+                if self.cvec.as_ref().is_some_and(|cv| cv.covers(last)) { self.cvec_apply(x, last, nt)?; }
+            }
             Ok(())
         };
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
@@ -5374,11 +5409,16 @@ impl<'a> GpuModel<'a> {
             // The previous layer's deferred stream write: fused into this layer's first hc_read, or run here when
             // something else reads the stacks first.
             let pend = self.hc_pend.take();
+            // The deferred write is layer il-1's (the previous forward's last layer at il == 0): steer it before
+            // anything reads the stacks, and keep the write unfused in that case.
+            let pend_layer = if il == 0 { c.n_layer.saturating_sub(1) } else { il - 1 };
+            let steer = pend != 0 && self.cvec.as_ref().is_some_and(|cv| cv.covers(pend_layer));
             let pre = (pend != 0).then_some((pend, true));
-            if pre.is_some() && (l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
+            if pre.is_some() && (steer || l.ple.is_some() || l.hc.is_none() || l.mhc.is_some()) {
                 g.hc_write(x, pend, p("inj"), ne, c.hc_n, nt, true)?;
+                if steer { self.cvec_apply(x, pend_layer, nt)?; }
             }
-            let pre = pre.filter(|_| l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
+            let pre = pre.filter(|_| !steer && l.ple.is_none() && l.hc.is_some() && l.mhc.is_none());
             if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
@@ -6495,6 +6535,37 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+}
+
+/// Load a control-vector GGUF for `--cvec-mode project` from the environment (bring-up wiring):
+/// STRATA_CVEC=file, STRATA_CVEC_SCALE (default 1.0), STRATA_CVEC_RANGE "first last" (default 1..n_layer-1).
+fn load_cvec(gpu: &dyn Backend, m: &Model) -> anyhow::Result<Option<Cvec>> {
+    let Ok(path) = std::env::var("STRATA_CVEC") else { return Ok(None) };
+    let path = std::path::PathBuf::from(path);
+    let scale: f32 = std::env::var("STRATA_CVEC_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (first, last) = match std::env::var("STRATA_CVEC_RANGE").ok().and_then(|v| {
+        let mut it = v.split_whitespace();
+        Some((it.next()?.parse::<usize>().ok()?, it.next()?.parse::<usize>().ok()?))
+    }) {
+        Some(r) => r,
+        None => (1, m.cfg.n_layer.saturating_sub(1)),
+    };
+    anyhow::ensure!(first <= last && last < m.cfg.n_layer, "STRATA_CVEC_RANGE {first} {last} outside 0..{} layers", m.cfg.n_layer);
+    let g = crate::gguf::Gguf::open(&path).with_context(|| format!("control vector {}", path.display()))?;
+    let n = m.cfg.n_embd;
+    let count = last - first + 1;
+    let mut bytes = Vec::with_capacity(count * n * 4);
+    for il in first..=last {
+        let t = g.tensors.get(&format!("direction.{il}"))
+            .with_context(|| format!("control vector {}: no direction.{il}", path.display()))?;
+        anyhow::ensure!(t.ty == 0 && t.dims.len() == 1 && t.dims[0] as usize == n,
+            "control vector direction.{il}: type {} dims {:?}, expected F32[{n}]", t.ty, t.dims);
+        bytes.extend_from_slice(g.bytes(t));
+    }
+    let t = crate::weights::Tensor { ty: crate::quant::GgmlType::F32, cols: n, rows: count, data: &bytes, scale: 1.0 };
+    let dir = gpu.upload(&t)?;
+    crate::say!("control vector: {} directions, layers {}..{}, scale {scale}", count, first, last);
+    Ok(Some(Cvec { dir, first, last, scale }))
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
