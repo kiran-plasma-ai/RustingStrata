@@ -1,0 +1,26 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    F32 k; F32 v; F32 wk; F32 wv; F32 tk; F32 tv; F32 hk; F32 hv; F32 ok; F32 ov;
+    uint n; uint nc; uint per;
+} p;
+
+// Inkling 2's K and V short causal convolutions in one dispatch (first n channels K, next n channels V).
+// Same math and history update as ink_conv.comp.
+void conv_one(F32 cur, F32 w, F32 taps, F32 hist, F32 o, uint c) {
+    bool has_taps = uint64_t(taps) != 0;
+    float x[8], acc = 0.0;
+    for (uint k = 0; k + 1 < p.nc; k++) x[k] = hist.v[k * p.n + c];
+    x[p.nc - 1] = cur.v[c];
+    for (uint k = 0; k < p.nc; k++) acc += x[k] * w.v[c * p.nc + k];
+    if (has_taps) for (uint lag = 0; lag < p.nc; lag++) acc += x[p.nc - 1 - lag] * taps.v[c / p.per * p.nc + lag];
+    o.v[c] = fdiv(x[p.nc - 1] + acc, sqrt_(float((has_taps ? 2 * p.nc : p.nc) + 1)));
+    for (uint k = 0; k + 1 < p.nc; k++) hist.v[k * p.n + c] = x[k + 1];
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c < p.n) conv_one(p.k, p.wk, p.tk, p.hk, p.ok, c);
+    else if (c < 2u * p.n) conv_one(p.v, p.wv, p.tv, p.hv, p.ov, c - p.n);
+}

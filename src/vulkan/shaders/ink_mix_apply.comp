@@ -1,0 +1,19 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 blocks; F32 cur; F32 w; F32 o; uint nb; uint n; uint nt; uint cgw; } p;
+
+// Pass 2 of parallel Inkling 2 depth mix: o[q, tok, i] = sum_s w[q, tok, s] * state(s, tok, i), accumulated in
+// ascending s order (bit-exact with ink_mix.comp) across cgw workgroups per query so all CUs share the streaming reads.
+float state(uint s, uint tok, uint i) {
+    return s < p.nb ? p.blocks.v[(s * p.nt + tok) * p.n + i] : p.cur.v[tok * p.n + i];
+}
+void main() {
+    uint qid = gl_WorkGroupID.x / p.cgw, tok = gl_WorkGroupID.y;
+    uint i = (gl_WorkGroupID.x % p.cgw) * 256u + gl_LocalInvocationID.x;
+    if (i >= p.n) return;
+    uint wo = (qid * p.nt + tok) * 8u;
+    float o = 0.0;
+    for (uint s = 0; s <= p.nb; s++) o += p.w.v[wo + s] * state(s, tok, i);
+    p.o.v[(qid * p.nt + tok) * p.n + i] = o;
+}

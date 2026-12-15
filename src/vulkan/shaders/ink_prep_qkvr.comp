@@ -1,0 +1,61 @@
+#version 460
+layout(local_size_x = 128) in;
+#include "common.glsl"
+layout(push_constant) uniform P {
+    F32 q; F32 r; F32 k; F32 v; F32 q_clip; F32 r_clip; U16 dk; U16 dv; I32 pos_ptr;
+    uint hd; uint nh; uint nkv; uint nr;
+    float qk_thr; float rel_thr; float v_eps; uint ring;
+    float log_alpha; float log_floor;
+} p;
+
+// Inkling 2 decode q/k/v/r clip + KV cache store in one dispatch: workgroups [0, nh) = Q, [nh, nh+nkv) = K,
+// [nh+nkv, nh+2*nkv) = V, [nh+2*nkv, 2*nh+2*nkv) = R. Each workgroup runs ink_clip.comp's exact math.
+shared float tq[128];
+
+#define CLIP_ONE(X, HAS_SCALE, SCALE, HAS_DST, DST, ROW, ROWS, W, THR, EPS, WHICH, LA) { \
+    uint at = (ROW) * (W) + t, sc_at = (ROW) * (W) + t; \
+    float v = 0.0; \
+    if (t < (W)) { \
+        v = (X).v[at]; \
+        if (HAS_SCALE) v *= (SCALE).v[sc_at]; \
+    } \
+    float ss = block_sum(v * v); \
+    uint pos0 = uint64_t(p.pos_ptr) != 0ul ? uint(p.pos_ptr.v[0]) : 0u; \
+    float mul = 1.0; \
+    if ((LA) != 0.0) mul *= 1.0 + (LA) * log(max(fdiv(float(pos0 + 1u), p.log_floor), 1.0)); \
+    float f = ((THR) > 0.0 ? min(fdiv((THR), sqrt_(ss) + 1e-6), 1.0) : fdiv(1.0, sqrt_(fdiv(ss, float(W)) + (EPS)))) * mul; \
+    if (t < (W)) { v *= f; (X).v[at] = v; } \
+    if (HAS_DST) { \
+        tq[t] = t < (W) ? v : 0.0; \
+        barrier(); \
+        uint mode = (WHICH) == 0u ? KV_MODE : VKV_MODE; \
+        if (mode >= 4u) { \
+            if ((W) == 128u && t < 32u) { \
+                vec4 a = vec4(tq[4u * t], tq[4u * t + 1u], tq[4u * t + 2u], tq[4u * t + 3u]); \
+                a = tq_wht4(a, t, false); \
+                tq[4u * t] = a.x; tq[4u * t + 1u] = a.y; tq[4u * t + 2u] = a.z; tq[4u * t + 3u] = a.w; \
+            } else if ((W) == 64u && t < 32u) { \
+                vec2 a = vec2(tq[2u * t], tq[2u * t + 1u]); \
+                a = tq_wht2(a, t, false); \
+                tq[2u * t] = a.x; tq[2u * t + 1u] = a.y; \
+            } \
+            barrier(); \
+        } \
+        uint dst_pos = pos0 % p.ring; \
+        uint dat = (dst_pos * (ROWS) + (ROW)) * (W) + t; \
+        kv_put_tq_which((DST), dat, (W), mode >= 4u ? tq[t] : v, sqrt_(ss) * f, t < (W), (WHICH)); \
+    } \
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (wg < p.nh) {
+        CLIP_ONE(p.q, true, p.q_clip, false, p.dk, wg, p.nh, p.hd, p.qk_thr, 0.0, 0u, p.log_alpha)
+    } else if (wg < p.nh + p.nkv) {
+        CLIP_ONE(p.k, false, p.q_clip, true, p.dk, wg - p.nh, p.nkv, p.hd, p.qk_thr, 0.0, 0u, 0.0)
+    } else if (wg < p.nh + 2u * p.nkv) {
+        CLIP_ONE(p.v, false, p.q_clip, true, p.dv, wg - p.nh - p.nkv, p.nkv, p.hd, 0.0, p.v_eps, 1u, 0.0)
+    } else {
+        CLIP_ONE(p.r, true, p.r_clip, false, p.dk, wg - p.nh - 2u * p.nkv, p.nh, p.nr, p.rel_thr, 0.0, 0u, p.log_alpha)
+    }
+}

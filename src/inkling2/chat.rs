@@ -420,6 +420,8 @@ pub fn generate_image_opts(
             } else {
                 next = if pure_greedy {
                     m.step_argmax(next)
+                } else if let Some(x) = m.step_sampled(next, smp) {
+                    x
                 } else {
                     let l = m.step(next);
                     smp.pick(&l)? as u32
@@ -432,6 +434,10 @@ pub fn generate_image_opts(
     }
     if trace { crate::say!("\noutput tokens: {out:?}"); }
     println!();
+    if let Some(g) = crate::deepseek::mat::dev::get() {
+        let d = g.lock().unwrap();
+        for p in &d.parts { p.be.vk_prof_dump(); }
+    }
     Ok(())
 }
 
