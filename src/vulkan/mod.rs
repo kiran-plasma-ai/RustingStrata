@@ -73,8 +73,10 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_ctrl_gate", include_bytes!("spv/ink_ctrl_gate.spv")),
     ("ink_ctrl_out", include_bytes!("spv/ink_ctrl_out.spv")),
     ("ink_ffn_sum", include_bytes!("spv/ink_ffn_sum.spv")),
+    ("ink_ffn_sum_mb", include_bytes!("spv/ink_ffn_sum_mb.spv")),
     ("ink_mix", include_bytes!("spv/ink_mix.spv")),
     ("ink_route", include_bytes!("spv/ink_route.spv")),
+    ("ink_slots", include_bytes!("spv/ink_slots.spv")),
     ("kv_store", include_bytes!("spv/kv_store.spv")),
     ("l2_norm", include_bytes!("spv/l2_norm.spv")),
     ("moe_combine", include_bytes!("spv/moe_combine.spv")),
@@ -1486,6 +1488,7 @@ impl Backend for Vk {
         st.tlag = 0;
         Ok(())
     }
+    fn capturing(&self) -> bool { self.0.st().rec.is_some() }
     fn graph(&self, key: u64, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.0.st();
         if let Some(&g) = st.graphs.get(&key) { return self.0.enqueue_cb(&mut st, Some(g)); }
@@ -1852,6 +1855,15 @@ impl Backend for Vk {
     }
     fn ink_ffn_sum_n(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, nt: usize, cpu: u64) -> anyhow::Result<()> {
         self.run("ink_ffn_sum", &[], [n.div_ceil(256), nt, 1], &[&acc, &d, &wts, &cpu, &(ne as u32), &(n as u32)])
+    }
+    fn ink_pool(&self) -> bool { std::env::var_os("STRATA_INK_POOL").is_some_and(|v| v != "0") }
+    fn ink_slots(&self, ids: u64, wts: u64, table: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, k: usize) -> anyhow::Result<()> {
+        ensure!(k <= 32, "ink_slots: k={k}");
+        self.run("ink_slots", &[], [1, 1, 1], &[&ids, &wts, &table, &slots, &wh, &h, &mb, &step, &(nh as u32), &(h_off as u32), &(k as u32)])
+    }
+    fn ink_ffn_sum_mb(&self, acc: u64, d: u64, wh: u64, k: usize, n: usize, mb: u64, y_off: usize, step: u64, slots: u64) -> anyhow::Result<()> {
+        let err = self.0.st().err.3;
+        self.run("ink_ffn_sum_mb", &[], [n.div_ceil(256), 1, 1], &[&acc, &d, &wh, &mb, &err, &step, &slots, &(k as u32), &(n as u32), &(y_off as u32)])
     }
     fn ink_route(&self, logits: u64, bias: u64, ids: u64, wts: u64, gu_sc: u64, dn_sc: u64, gsc_out: u64, n_expert: usize, k: usize, exp_scale: f32, rows: usize) -> anyhow::Result<()> {
         ensure!(n_expert <= 512 && k <= 32, "ink_route: n_expert={n_expert} k={k}");

@@ -1,0 +1,37 @@
+#version 460
+#pragma use_vulkan_memory_model
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 256) in;
+#include "common.glsl"
+layout(push_constant) uniform P { F32 acc; F32 d; F32 wh; MB mb; U32 err; I32 step; I32 slots; uint k; uint n; uint y_off; } p;
+
+// ink_ffn_sum of the resident pool experts (wh, 0 for a miss) plus, when an expert missed, the CPU worker's sum at
+// word y_off of the mailbox once its done flag (word 16) reaches step[1]. Polls directly like CUDA's ink_ffn_sum_mb:
+// Inkling 2 has no stalled-layer resume, so a give-up is a hard error (err[0] = 1), never a partial result. The host
+// raises err[2] near the driver's hang timeout so a dead worker aborts within 256 polls instead of resetting the GPU.
+shared bool miss;
+void main() {
+    if (gl_LocalInvocationID.x == 0) {
+        bool m = false;
+        for (uint j = 0; j < p.k; j++) m = m || p.slots.v[j] < 0;
+        miss = m;
+        if (m) {
+            uint seq = uint(p.step.v[1]), spins = 0;
+            while (atomicLoad(p.mb.v[16], gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != seq) {
+                if (++spins >= (1u << 22) || ((spins & 0xffu) == 0u && atomicLoad(p.err.v[2], gl_ScopeDevice, 0, 0) != 0u)) {
+                    p.err.v[0] = 1;
+                    break;
+                }
+            }
+        }
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.n) return;
+    float o = miss ? uintBitsToFloat(p.mb.v[p.y_off + c]) : 0.0;
+    for (uint e = 0; e < p.k; e++) {
+        float w = p.wh.v[e];
+        if (w != 0.0) o += w * p.d.v[e * p.n + c];
+    }
+    p.acc.v[c] = o;
+}
