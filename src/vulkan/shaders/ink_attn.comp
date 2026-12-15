@@ -5,10 +5,14 @@ layout(push_constant) uniform P { F32 q; F32 r; F32 sink; U16 k; U16 v; F32 bias
                                   uint rows; uint at; uint ring; uint nh; uint nkv; uint hd; uint nr; uint ext; } p;
 
 // Inkling 2's attention of one token, first of two dispatches: workgroup (head, chunk) of 4 warps takes the 64 rows
-// from chunk * 64, a warp one row at a time. Supports KV_MODE 0/1/2/3/7 via ldkv(). CUDA: ink_attn.
+// from chunk * 64. When hd % 4 == 0 (hd = 128 on Inkling 2), K and V load four elements per lane with ldkv4, the
+// relative bias slice and r are staged in shared memory, and all four warps accumulate V in parallel. Other head
+// dims keep the scalar per-row path. Supports KV_MODE 0/1/2/3/7 via ldkv/ldkv4. CUDA: ink_attn / ink_attn_128.
 shared float qs[128];
+shared float rs[32];
+shared float bs[64 * 32];
 shared float ps[64];
-shared float acc[128];
+shared float ac[4][128];
 shared float tro[128];
 void main() {
     uint h = gl_WorkGroupID.x, kh = h / (p.nh / p.nkv), kw = p.nkv * p.hd, t = gl_LocalInvocationID.x;
@@ -19,7 +23,17 @@ void main() {
         at = pos % p.ring;
     }
     uint i0 = gl_WorkGroupID.y * 64, n = i0 < rows ? min(64u, rows - i0) : 0u;
+    bool tiled = p.hd % 4u == 0u;
+    bool new_bias = tiled && p.nr <= 32u;
     if (t < p.hd) qs[t] = p.q.v[h * p.hd + t];
+    if (new_bias && t < p.nr) rs[t] = p.r.v[h * p.nr + t];
+    if (new_bias) {
+        for (uint idx = t; idx < n * p.nr; idx += 128u) {
+            uint j = idx / p.nr, c = idx - j * p.nr, i = i0 + j;
+            uint dist = at >= i ? at - i : at + rows - i;
+            bs[idx] = dist < p.ext ? p.bias.v[dist * p.nr + c] : 0.0;
+        }
+    }
     barrier();
     if (TQ_K) {
         for (uint g = 0u; g < p.hd / 128u; g++) {
@@ -38,17 +52,42 @@ void main() {
         barrier();
     }
     float scale = fdiv(1.0, sqrt_(float(p.hd)));
-    for (uint j = WARP; j < 64; j += 4) {
-        uint i = i0 + j, dist = at >= i ? at - i : at + rows - i;
-        float d = 0.0;
-        if (j < n) {
-            uint ko = i * kw + kh * p.hd;
-            for (uint c = LANE; c < p.hd; c += 32) d += qs[c] * ldkv_k(p.k, ko + c, p.hd);
-            d *= scale;
-            if (dist < p.ext) for (uint c = LANE; c < p.nr; c += 32) d += p.r.v[h * p.nr + c] * p.bias.v[dist * p.nr + c];
+    if (tiled) {
+        uint c4 = 4u * LANE;
+        bool lk = c4 < p.hd, lb = new_bias && LANE < p.nr;
+        for (uint j = WARP; j < 64; j += 4) {
+            uint i = i0 + j, dist = at >= i ? at - i : at + rows - i;
+            float d = 0.0;
+            if (j < n) {
+                if (lk) {
+                    uvec2 kk = ldkv4_k(p.k, i * kw + kh * p.hd + c4, p.hd);
+                    vec2 k01 = unpackFloat2x16(kk.x), k23 = unpackFloat2x16(kk.y);
+                    d = (qs[c4] * k01.x + qs[c4 + 1u] * k01.y + qs[c4 + 2u] * k23.x + qs[c4 + 3u] * k23.y) * scale;
+                }
+                if (dist < p.ext) {
+                    if (new_bias) {
+                        if (lb) d += rs[LANE] * bs[j * p.nr + LANE];
+                    } else {
+                        for (uint c = LANE; c < p.nr; c += 32) d += p.r.v[h * p.nr + c] * p.bias.v[dist * p.nr + c];
+                    }
+                }
+            }
+            d = warp_sum(d);
+            if (LANE == 0 && j < n) ps[j] = d - p.sink.v[h];
         }
-        d = warp_sum(d);
-        if (LANE == 0 && j < n) ps[j] = d - p.sink.v[h];
+    } else {
+        for (uint j = WARP; j < 64; j += 4) {
+            uint i = i0 + j, dist = at >= i ? at - i : at + rows - i;
+            float d = 0.0;
+            if (j < n) {
+                uint ko = i * kw + kh * p.hd;
+                for (uint c = LANE; c < p.hd; c += 32) d += qs[c] * ldkv_k(p.k, ko + c, p.hd);
+                d *= scale;
+                if (dist < p.ext) for (uint c = LANE; c < p.nr; c += 32) d += p.r.v[h * p.nr + c] * p.bias.v[dist * p.nr + c];
+            }
+            d = warp_sum(d);
+            if (LANE == 0 && j < n) ps[j] = d - p.sink.v[h];
+        }
     }
     barrier();
     float mx = -3.0e38;
@@ -56,16 +95,37 @@ void main() {
     barrier();
     if (t < n) ps[t] = expf_(ps[t] - mx);
     barrier();
-    uint c = t % p.hd, parts = 128 / p.hd;
-    float a = 0.0;
-    for (uint j = t / p.hd; j < n; j += parts) a += ps[j] * ldkv_v(p.v, (i0 + j) * kw + kh * p.hd + c, p.hd);
-    acc[t] = a;
-    barrier();
     uint o = (h * gl_NumWorkGroups.y + gl_WorkGroupID.y) * (p.hd + 2);
+    if (tiled) {
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        uint c4 = 4u * LANE;
+        if (c4 < p.hd) {
+            for (uint j = WARP; j < n; j += 4) {
+                uvec2 vv = ldkv4_v(p.v, (i0 + j) * kw + kh * p.hd + c4, p.hd);
+                vec2 v01 = unpackFloat2x16(vv.x), v23 = unpackFloat2x16(vv.y);
+                float pj = ps[j];
+                a0 += pj * v01.x; a1 += pj * v01.y; a2 += pj * v23.x; a3 += pj * v23.y;
+            }
+            ac[WARP][c4] = a0; ac[WARP][c4 + 1u] = a1; ac[WARP][c4 + 2u] = a2; ac[WARP][c4 + 3u] = a3;
+        }
+        barrier();
+        if (t < p.hd) {
+            float s = (ac[0][t] + ac[1][t]) + (ac[2][t] + ac[3][t]);
+            if (TQ_V) tro[t] = s; else p.sc.v[o + 2u + t] = s;
+        }
+    } else {
+        uint c = t % p.hd, parts = 128 / p.hd;
+        float a = 0.0;
+        for (uint j = t / p.hd; j < n; j += parts) a += ps[j] * ldkv_v(p.v, (i0 + j) * kw + kh * p.hd + c, p.hd);
+        ac[0][t] = a;
+        barrier();
+        if (t < p.hd) {
+            float s = 0.0;
+            for (uint j = 0; j < parts; j++) s += ac[0][j * p.hd + t];
+            if (TQ_V) tro[t] = s; else p.sc.v[o + 2u + t] = s;
+        }
+    }
     if (TQ_V) {
-        float s = 0.0;
-        if (t < p.hd) for (uint j = 0; j < parts; j++) s += acc[j * p.hd + t];
-        tro[t] = s;
         barrier();
         for (uint g = 0u; g < p.hd / 128u; g++) {
             if (t < 32u) {
@@ -81,16 +141,12 @@ void main() {
             tro[2u * t] = av.x; tro[2u * t + 1u] = av.y;
         }
         barrier();
-        if (t < p.hd) p.sc.v[o + 2 + t] = tro[t];
-    } else if (t < p.hd) {
-        float s = 0.0;
-        for (uint j = 0; j < parts; j++) s += acc[j * p.hd + t];
-        p.sc.v[o + 2 + t] = s;
+        if (t < p.hd) p.sc.v[o + 2u + t] = tro[t];
     }
     if (t == 0) {
         float z = 0.0;
         for (uint j = 0; j < n; j++) z += ps[j];
         p.sc.v[o] = mx;
-        p.sc.v[o + 1] = z;
+        p.sc.v[o + 1u] = z;
     }
 }

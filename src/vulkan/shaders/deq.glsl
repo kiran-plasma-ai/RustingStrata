@@ -357,6 +357,12 @@ void qw(U8 w, uint b, uint sub, out uint lo, out uint hi, out float d, out float
 // Shuffle within a logical 32-lane warp (works on both wave32 and wave64).
 uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInvocationID & ~31u) | src) : src); }
 
+uint ldw4(uint raw, uint raw2, uint idx) {
+    uint a = shfl32(raw, min(idx, 31u));
+    uint b = shfl32(raw2, idx >= 32u ? min(idx, 36u) - 32u : 0u);
+    return idx < 32u ? a : b;
+}
+
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
 void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {
@@ -395,6 +401,28 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         d = d0 * (0.5 + float(aux >> 28u)) * 0.25;
         lo = apply_signs(uint(g), sg & 15u);
         hi = apply_signs(uint(g >> 32u), sg >> 4u);
+        return;
+    }
+    if (full && T == 12) {  // Q4_K (144 bytes = 36 uint32 words from 4-aligned base): 1 coalesced U32 load (+4 tail words) + shuffles
+        m = 0.0;
+        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
+        uint al = uint(addr & 2ul) * 8u;
+        uint raw = U32(base4).v[sub];
+        uint raw2 = sub < 4u ? U32(base4).v[32u + sub] : 0u;
+        uint dm = ldw4(raw, raw2, 0u), s1 = ldw4(raw, raw2, 1u), s2 = ldw4(raw, raw2, 2u), s3 = ldw4(raw, raw2, 3u);
+        if (al != 0u) {
+            dm = (dm >> 16) | (s1 << 16); s1 = (s1 >> 16) | (s2 << 16);
+            s2 = (s2 >> 16) | (s3 << 16); s3 = (s3 >> 16) | (ldw4(raw, raw2, 4u) << 16);
+        }
+        uint e = sub * 8u, j = e >> 6, h = (e >> 5) & 1u, bit = 2u * j + h, sh = 8u * (bit & 3u);
+        uint sa = (s1 >> sh) & 255u, sc = (s2 >> sh) & 255u, se = (s3 >> sh) & 255u, s, mi;
+        if (bit < 4u) { s = sa & 63u; mi = sc & 63u; }
+        else { s = (se & 15u) | (sa >> 6) << 4; mi = (se >> 4) | (sc >> 6) << 4; }
+        d = h2f(dm & 0xFFFFu) * float(s); m = h2f(dm >> 16) * float(mi);
+        uint widx = 4u + 2u * (4u * j + (sub & 3u));
+        uint a = ldw4(raw, raw2, widx), b1 = ldw4(raw, raw2, widx + 1u), c = al != 0u ? ldw4(raw, raw2, widx + 2u) : 0u;
+        uvec2 v = al == 0u ? uvec2(a, b1) : uvec2((a >> 16) | (b1 << 16), (b1 >> 16) | (c << 16));
+        lo = (v.x >> (4u * h)) & 0x0F0F0F0Fu; hi = (v.y >> (4u * h)) & 0x0F0F0F0Fu;
         return;
     }
     if (full && T == 11) {  // Q3_K (110 bytes = 28 uint32 words from 4-aligned base): 1 coalesced U32 load per lane + register shuffles
