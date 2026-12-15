@@ -748,14 +748,45 @@ impl Device {
     }
 
     fn step_fast(&mut self, m: &Inkling2Model, tok: u32, argmax: bool) -> (Vec<f32>, u32) {
+        let mut d = dev::get().unwrap().lock().unwrap();
+        self.run_fast(m, tok, argmax, &mut d).expect("inkling2 device fast step");
+        let be = &*d.parts[0].be;
+        let o = self.scr.addr();
+        let out = if argmax {
+            (Vec::new(), be.get::<i32>(&self.scr, ((self.s.amax - o) / 4) as usize, 1).expect("inkling2 amax readback")[0] as u32)
+        } else {
+            (be.get(&self.scr, ((self.s.logits - o) / 4) as usize, m.cfg.n_vocab).expect("inkling2 logits readback"), 0)
+        };
+        self.after_fast(m, &mut d);
+        out
+    }
+
+    /// Sampled decode step: replays the same graph, then reads only the top `k_gpu` `(token, logit)` pairs
+    /// (`topk_rows`, `8 * k_gpu` bytes instead of `4 * n_vocab`). Falls back to the full row if `topk_rows` or
+    /// `Sampler::pick_topk` cannot prove the candidate set exact (e.g. too many DRY hits inside the top-k).
+    pub(super) fn step_sampled(&mut self, m: &Inkling2Model, tok: u32, smp: &mut crate::ops::Sampler, k_gpu: usize) -> Result<u32, Vec<f32>> {
+        let mut d = dev::get().unwrap().lock().unwrap();
+        self.run_fast(m, tok, false, &mut d).expect("inkling2 device fast step");
+        let be = &*d.parts[0].be;
+        let o = self.scr.addr();
+        let tk = be.topk_rows(self.s.logits, m.cfg.n_vocab, 1, k_gpu).ok().flatten();
+        let picked = tk.and_then(|tk| smp.pick_topk(&tk).ok().flatten()).map(|i| i as u32);
+        let out = match picked {
+            Some(x) => Ok(x),
+            None => Err(be.get(&self.scr, ((self.s.logits - o) / 4) as usize, m.cfg.n_vocab).expect("inkling2 logits readback")),
+        };
+        self.after_fast(m, &mut d);
+        out
+    }
+
+    fn run_fast(&mut self, m: &Inkling2Model, tok: u32, argmax: bool, d: &mut dev::Dev) -> Result<()> {
         let (c, pos) = (&m.cfg, m.toks.len());
         let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
         let (mut emb, mut cur) = (vec![0f32; n], vec![0f32; n]);
         m.tok_embd.row_into(tok as usize, &mut emb);
         rms_norm_w(&emb, &m.tok_norm, c.eps, &mut cur);
-        let mut d = dev::get().unwrap().lock().unwrap();
         let be = &*d.parts[0].be;
-        let out = (|| -> Result<(Vec<f32>, u32)> {
+        (|| -> Result<()> {
             if !self.ahead { self.to_device(m, be, pos)?; }
             be.put(&cur, &self.scr, ((self.s.cur - o) / 4) as usize)?;
             be.put(&[pos as i32], &self.scr, ((self.s.pos - o) / 4) as usize)?;
@@ -876,23 +907,21 @@ impl Device {
                     be.argmax_rows(self.s.logits, c.n_vocab, 1, self.s.amax)?;
                 }
             }
-            let out = if argmax {
-                (Vec::new(), be.get::<i32>(&self.scr, ((self.s.amax - o) / 4) as usize, 1)?[0] as u32)
-            } else {
-                (be.get(&self.scr, ((self.s.logits - o) / 4) as usize, c.n_vocab)?, 0)
-            };
-            Ok(out)
-        })().expect("inkling2 device fast step");
-        // The read waited for the token: the pool's slots are free to change.
+            Ok(())
+        })()
+    }
+
+    /// Runs after the token's readback (which waited for the GPU): the expert pool's slots are free to change.
+    fn after_fast(&mut self, m: &Inkling2Model, d: &mut dev::Dev) {
+        let pos = m.toks.len();
         if let Some(p) = &mut self.pool {
-            p.adapt(&mut d).expect("inkling2 expert pool");
+            p.adapt(d).expect("inkling2 expert pool");
             if std::env::var_os("STRATA_DS_PROF").is_some() && pos % 32 == 0 {
                 let [hit, miss, moved] = std::mem::take(&mut p.stats);
                 eprintln!("PROF pool at {pos}: {hit} expert uses in VRAM, {miss} on the CPU, {moved} copied in; CPU worker {:.1} ms a token",
                     p.worker.busy().as_secs_f64() * 1e3 / p.tokens.max(1) as f64);
             }
         }
-        out
     }
 
     /// The core passes as one HIP/CUDA graph when every core layer has its experts in VRAM: about 1100 launches a

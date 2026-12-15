@@ -344,6 +344,8 @@ pub fn decode_with(
             } else {
                 next = if pure_greedy {
                     m.step_argmax(next)
+                } else if let Some(x) = m.step_sampled(next, smp) {
+                    x
                 } else {
                     let l = m.step(next);
                     pick_tok(smp, &l)
