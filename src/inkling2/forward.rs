@@ -1294,6 +1294,22 @@ impl<'a> Inkling2Model<'a> {
         if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
         out
     }
+    /// Sampled decode step using GPU `topk_rows` (256-byte readback instead of the full vocabulary) when `smp` is
+    /// bit-exact on a top-32 candidate set (`Sampler::can_use_topk`, DRY included). Returns `None` without running
+    /// the token when GPU top-k does not apply; the caller then runs the full-logits `step` + `Sampler::pick` path.
+    pub fn step_sampled(&mut self, tok: u32, smp: &mut crate::ops::Sampler) -> Option<u32> {
+        const K_GPU: usize = 32;
+        if self.dspark.is_some() || !smp.can_use_topk(K_GPU) || std::env::var_os("STRATA_NO_GPU_TOPK").is_some() {
+            return None;
+        }
+        let res = self.step_with(tok, |d, m| d.step_sampled(m, tok, smp, K_GPU), |l| Err(l));
+        let i = match res {
+            Ok(i) => i,
+            Err(mut l) => smp.pick_mut(&mut l).ok()? as u32,
+        };
+        if let Some(ng) = &mut self.ngram { ng.accept(&[tok]); }
+        Some(i)
+    }
 
     fn verify_one(&mut self, tok: u32) -> Vec<f32> {
         let pos0 = self.toks.len();
@@ -1431,6 +1447,7 @@ impl<'a> Inkling2Model<'a> {
         }
         let (draft, from_ds) = self.propose_drafts(anchor_tok, max_draft, eos);
         if draft.is_empty() {
+            if let Some(next) = self.step_sampled(anchor_tok, smp) { return vec![next]; }
             let l = self.step(anchor_tok);
             let next = smp.pick(&l).unwrap_or_else(|_| crate::ops::argmax(&l)) as u32;
             return vec![next];
