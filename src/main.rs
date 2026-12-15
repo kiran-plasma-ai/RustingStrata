@@ -6172,7 +6172,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
             rusting_strata::raon::ARCH => rusting_strata::raon::chat::serve(&g, &tok, &name)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
                 max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
-                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()?, lora: engine.lora_specs() })?,
+                mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()?, lora: engine.lora_specs() }, Some(s.stats.clone()))?,
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
@@ -6731,6 +6731,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
                 st.busy -= 1;
+                st.finish_request();
                 gpu_stats(r, &mut st);
                 return match res {
                     Ok(d) => {
