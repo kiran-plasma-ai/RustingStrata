@@ -428,6 +428,40 @@ pub trait Backend: Send {
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()>;
     /// Top-`k` `(index, value)` pairs per row (descending; first index on ties) from `rows` contiguous rows of `n`
     /// f32s at `x`. Returns `Ok(None)` when unsupported or outside device kernel bounds so callers fall back to CPU.
+    /// Dumps and resets the `STRATA_VK_PROF` per-kernel GPU totals on backends that collect them.
+    fn vk_prof_dump(&self) {}
+    /// Whether Inkling 2's fused decode kernels (`gemv_f_add3`, `ink_conv2`, `ink_conv_res`, `ink_prep_qkvr`) exist.
+    fn ink_fused(&self) -> bool { false }
+    /// Two-pass parallel Inkling 2 depth mix (`w` holds `nq * nt * 8` scratch floats).
+    fn ink_mix_par(&self, _blocks: u64, _nb: usize, _cur: u64, _q: u64, _nq: usize, _w: u64, _out: u64, _n: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no parallel ink_mix", self.name())
+    }
+    /// `y0 += w0 @ x`, `y1 += w1 @ x[cols..]`, `y2 += w2 @ x[2*cols..]` (F32 weights; `y1`/`y2` unused when rows are 0).
+    fn gemv_f_add3(&self, _w0: &GpuTensor, _w1: &GpuTensor, _w2: &GpuTensor, _x: u64, _y0: u64, _y1: u64, _y2: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no fused F32 add GEMV", self.name())
+    }
+    /// Single-matrix `y += w @ x` (F32 weights).
+    fn gemv_f_add(&self, _w: &GpuTensor, _x: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no fused F32 add GEMV", self.name())
+    }
+    /// Inkling 2's K and V short causal convolutions in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_conv2(&self, _k: u64, _v: u64, _wk: u64, _wv: u64, _tk: u64, _tv: u64, _hk: u64, _hv: u64, _ok: u64, _ov: u64,
+                 _n: usize, _nc: usize, _per: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no ink_conv2", self.name())
+    }
+    /// Inkling 2's short causal convolution plus an optional residual (`res == 0` for none; `res` may equal `out`).
+    #[allow(clippy::too_many_arguments)]
+    fn ink_conv_res(&self, _cur: u64, _w: u64, _taps: u64, _hist: u64, _res: u64, _out: u64, _n: usize, _nc: usize, _per: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no ink_conv_res", self.name())
+    }
+    /// Inkling 2 decode q/k/v/r clip and KV cache store in one dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_prep_qkvr(&self, _q: u64, _r: u64, _k: u64, _v: u64, _q_clip: u64, _r_clip: u64, _dk: u64, _dv: u64, _pos: u64,
+                     _hd: usize, _nh: usize, _nkv: usize, _nr: usize, _qk_thr: f32, _rel_thr: f32, _v_eps: f32, _ring: usize,
+                     _log_alpha: f32, _log_floor: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: no ink_prep_qkvr", self.name())
+    }
     fn topk_rows(&self, _x: u64, _n: usize, _rows: usize, _k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         Ok(None)
     }

@@ -33,7 +33,13 @@ struct FullExps {
     dn_scale: Option<Arc<SlabBuf>>,
 }
 
-struct DLayer { res_query: Option<Buf>, norms: Buf, q_clip: Buf, rel_bias: Buf, rel_clip: Buf, convs: [Buf; 4], ffn_query: Buf, ffn_norm: Buf, full_exps: Option<FullExps> }
+struct DLayer {
+    res_query: Option<Buf>, norms: Buf, q_clip: Buf, rel_bias: Buf, rel_clip: Buf, convs: [Buf; 4], ffn_query: Buf, ffn_norm: Buf,
+    full_exps: Option<FullExps>,
+    /// [q_A; k_A; v_A] packed F32 LoRA A weights (`3 * rank_pad` rows) and the three B matrices for `gemv_f_add3`.
+    lora_qkv_a: Option<GpuTensor>,
+    lora_qkv_b: [Option<GpuTensor>; 3],
+}
 /// The controllers of a core layer, Q, K, V and FFN one after another, as f16.
 struct DLoop { msg_query: Buf, down: Buf, gain: Buf, forget: Buf }
 /// Attention rows as f16 `[row][key head][channel]` and the four convolution histories, one after another. A
@@ -59,7 +65,7 @@ pub(super) fn pf_tokens() -> usize {
 #[derive(Clone, Copy)]
 pub(super) struct Scratch {
     cur: u64, x: u64, blocks: u64, bank: u64, outb: u64, prelude: u64, msg: u64, ins: u64, ins2: u64, gate: u64, nrm: u64, nrm_xq: u64,
-    q: u64, r: u64, sink: u64, og: u64, k: u64, v: u64, kp: u64, vp: u64, att: u64, proj: u64, h: u64, h2: u64, hn: u64, wh: u64, step: u64,
+    q: u64, r: u64, sink: u64, og: u64, k: u64, v: u64, kp: u64, vp: u64, mix_w: u64, att: u64, proj: u64, h: u64, h2: u64, hn: u64, wh: u64, step: u64,
     y: u64, d: u64, ids: u64, xh: u64, xq: u64, wc: u64, rlogits: u64, amax: u64, pos: u64, acc: u64, logits: u64, end: u64,
 }
 
@@ -79,7 +85,8 @@ impl Scratch {
         Scratch {
             cur: f(n), x: f(n), blocks: f(4 * n), bank: f(4 * n), outb: f(n), prelude: f(n), msg: f(4 * n), ins: f(3 * n), ins2: f(3 * n),
             gate: f(4 * rank), nrm: f(3 * n), nrm_xq: f(3 * xq_row_floats), q: f(q), r: f(c.n_head * c.n_rel), sink: f(c.n_head), og: f(q), k: f(c.n_head_kv * c.head_dim),
-            v: f(c.n_head_kv * c.head_dim), kp: f(c.n_head_kv * c.n_conv), vp: f(c.n_head_kv * c.n_conv), att: f(q), proj: f(n), h: f(n),
+            v: f(c.n_head_kv * c.head_dim), kp: f(c.n_head_kv * c.n_conv), vp: f(c.n_head_kv * c.n_conv),
+            mix_w: f(4 * 8), att: f(q), proj: f(n), h: f(n),
             h2: f(n), hn: f(n), wh: f(c.n_used.next_multiple_of(4)), step: f(4), y: f(c.n_used * 2 * c.n_ff_exp), d: f(c.n_used * n), ids: f(3 * c.n_used), xh: f(n), xq: f(c.n_used * c.n_ff_exp), wc: f(c.n_used + n), rlogits: f(c.n_expert), amax: f(16), pos: f(1), acc: f(n),
             logits: f(vocab), end: a - base,
         }
@@ -93,7 +100,7 @@ impl Scratch {
     pub(super) fn aligned(base: u64, c: &Inkling2Config, rank: usize, vocab: usize) -> bool {
         let s = Self::at(base, c, rank, vocab);
         [s.cur, s.x, s.blocks, s.bank, s.outb, s.prelude, s.msg, s.ins, s.ins2, s.gate, s.nrm, s.nrm_xq, s.q, s.r,
-            s.sink, s.og, s.k, s.v, s.kp, s.vp, s.att, s.proj, s.h, s.h2, s.hn, s.wh, s.step, s.y, s.d, s.ids, s.xh,
+            s.sink, s.og, s.k, s.v, s.kp, s.vp, s.mix_w, s.att, s.proj, s.h, s.h2, s.hn, s.wh, s.step, s.y, s.d, s.ids, s.xh,
             s.xq, s.wc, s.rlogits, s.amax, s.pos, s.acc, s.logits]
             .iter().all(|&at| (at - base) % 16 == 0)
             && s.end % 16 == 0
@@ -394,20 +401,41 @@ impl Device {
         }
         let made = (|| -> Result<Self> {
                 let (mut layers, loops, slots, out_query, out_norm, scr, sc_buf, lora_tmp, lora_delta) = {
-                let d = dev::get().unwrap().lock().unwrap();
+                let mut d = dev::get().unwrap().lock().unwrap();
+                let fused = d.parts[0].be.ink_fused() && std::env::var_os("STRATA_INK_NO_FUSE").is_none();
+                let layers = m.layers.iter().map(|l| {
+                    let n = c.n_embd;
+                    // Pack [q_A; k_A; v_A] (pre-scaled by each target's mult) so all three LoRA A projections are one GEMV.
+                    let (lora_qkv_a, lora_qkv_b) = if fused && let Some(lo) = &l.lora && let (Some(qp), Some(kp), Some(vp)) = (&lo.q, &lo.k, &lo.v) {
+                        let (rp, idim) = (qp.rank_pad, qp.in_dim);
+                        if kp.rank_pad == rp && vp.rank_pad == rp && kp.in_dim == idim && vp.in_dim == idim {
+                            let mut ab = Vec::with_capacity(3 * rp * idim * 4);
+                            for p in [qp, kp, vp] { for &x in &p.a { ab.extend_from_slice(&(x * p.mult).to_le_bytes()); } }
+                            let g = d.pick(ab.len());
+                            let aid = d.upload_on(g, &ab, GgmlType::F32, 3 * rp, idim, 1.0)
+                                .ok_or_else(|| anyhow::anyhow!("inkling2: packed LoRA QKV A upload failed"))?;
+                            let ta = d.tensor(aid).clone();
+                            let tb = |p: &super::LoraProj| d.tensor(p.b_gpu.unwrap()).clone();
+                            (Some(ta), [Some(tb(qp)), Some(tb(kp)), Some(tb(vp))])
+                        } else { (None, [None, None, None]) }
+                    } else { (None, [None, None, None]) };
+                    let be = &*d.parts[0].be;
+                    Ok(DLayer {
+                        res_query: l.res_query.as_ref().map(|q| up(be, q)).transpose()?,
+                        norms: up(be, &l.norms.concat())?,
+                        q_clip: up(be, &l.q_clip)?,
+                        // The file's order, `[distance][channel]`.
+                        rel_bias: up(be, &(0..nr * ext).map(|i| l.rel_bias[i % nr * ext + ext - 1 - i / nr]).collect::<Vec<_>>())?,
+                        rel_clip: up(be, &l.rel_clip)?,
+                        convs: [up(be, &l.convs[0])?, up(be, &l.convs[1])?, up(be, &l.convs[2])?, up(be, &l.convs[3])?],
+                        ffn_query: up(be, &l.ffn_query)?,
+                        ffn_norm: up(be, &l.ffn_norm)?,
+                        full_exps: None,
+                        lora_qkv_a,
+                        lora_qkv_b,
+                    })
+                }).collect::<Result<Vec<_>>>()?;
                 let be = &*d.parts[0].be;
-                let layers = m.layers.iter().map(|l| Ok(DLayer {
-                    res_query: l.res_query.as_ref().map(|q| up(be, q)).transpose()?,
-                    norms: up(be, &l.norms.concat())?,
-                    q_clip: up(be, &l.q_clip)?,
-                    // The file's order, `[distance][channel]`.
-                    rel_bias: up(be, &(0..nr * ext).map(|i| l.rel_bias[i % nr * ext + ext - 1 - i / nr]).collect::<Vec<_>>())?,
-                    rel_clip: up(be, &l.rel_clip)?,
-                    convs: [up(be, &l.convs[0])?, up(be, &l.convs[1])?, up(be, &l.convs[2])?, up(be, &l.convs[3])?],
-                    ffn_query: up(be, &l.ffn_query)?,
-                    ffn_norm: up(be, &l.ffn_norm)?,
-                    full_exps: None,
-                })).collect::<Result<Vec<_>>>()?;
                 let half = |w: &[Vec<f16>]| up(be, w.concat().reinterpret_cast());
                 let loops = m.loops.iter().map(|l| {
                     Ok(DLoop { msg_query: up(be, &l.msg_query)?, down: half(&l.down)?, gain: half(&l.gain)?, forget: half(&l.forget)? })
@@ -1948,10 +1976,17 @@ impl Device {
         let lp = &self.loops[ip.clamp(c.loop_start, c.loop_end - 1) - c.loop_start];
         let hist = |j: usize| ds.hist.addr() + f(hists(c).0[j]);
         let w = |x: &Mat| d.tensor(x.gpu.unwrap());
+        let fused = graph && be.ink_fused() && std::env::var_os("STRATA_INK_NO_FUSE").is_none();
+        let lora_fused = fused && std::env::var_os("STRATA_INK_NO_LORA_FUSE").is_none();
+        let mix_par = fused && std::env::var_os("STRATA_INK_NO_MIXPAR").is_none();
         let (mut ins, mut n_in) = (s.cur, 1);
         if let Some(q) = &l.res_query {
             (ins, n_in) = (s.ins, q.len() / (4 * n));
-            be.ink_mix(s.blocks, *nb, s.cur, q.addr(), n_in, ins, n)?;
+            if mix_par && (1..=4).contains(&*nb) {
+                be.ink_mix_par(s.blocks, *nb, s.cur, q.addr(), n_in, s.mix_w, ins, n, 1)?;
+            } else {
+                be.ink_mix(s.blocks, *nb, s.cur, q.addr(), n_in, ins, n)?;
+            }
         }
         if msgs {
             be.ink_ctrl(lp.down.addr(), lp.gain.addr(), lp.forget.addr(), ins, n_in, s.msg, s.gate, s.ins2, n, rank, 3)?;
@@ -1972,6 +2007,7 @@ impl Device {
             })?;
         }
         let inp = |j: usize| s.nrm + f(j.min(n_n - 1) * n);
+        let (gate_p, r_p, k_p, v_p) = (s.og, s.r, s.k, s.v);
         be.batch(&mut || {
             be.gemvq2(w(&ml.wq), w(&ml.gate), inp(0), n, norm_xq(0), s.q, s.og, 1)?;
             be.gemvq(w(&ml.rel), inp(0), n, norm_xq(0), s.r, ml.rel.rows, 1)?;
@@ -1988,7 +2024,10 @@ impl Device {
             }
             Ok(())
         })?;
-        if let Some(lo) = &ml.lora {
+        if fused && n_n == 1 && let (Some(la), [Some(bq), Some(bk), Some(bv)]) = (&l.lora_qkv_a, &l.lora_qkv_b) && lora_fused {
+            be.gemv(la, inp(0), self.lora_tmp.addr())?;
+            be.gemv_f_add3(bq, bk, bv, self.lora_tmp.addr(), s.q, k_p, v_p)?;
+        } else if let Some(lo) = &ml.lora {
             let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
             let (kx, vx) = (if n_n == 1 { inp(0) } else { inp(1) }, if n_n == 1 { inp(0) } else { inp(2) });
             if let Some(p) = &lo.q { lora_proj(be, d, p, inp(0), n, s.q, 1, true, tmp, delta)?; }
@@ -1996,46 +2035,74 @@ impl Device {
             if let Some(p) = &lo.v { lora_proj(be, d, p, vx, n, s.v, 1, true, tmp, delta)?; }
         }
         let taps = if ml.conv_proj.is_some() { [s.kp, s.vp] } else { [0, 0] };
-        be.batch(&mut || {
-            be.ink_conv(s.k, l.convs[0].addr(), taps[0], hist(0), s.k, kw, nc, hd)?;
-            be.ink_conv(s.v, l.convs[1].addr(), taps[1], hist(1), s.v, kw, nc, hd)
-        })?;
+        if fused && taps[0] == 0 {
+            be.ink_conv2(s.k, s.v, l.convs[0].addr(), l.convs[1].addr(), 0, 0, hist(0), hist(1), k_p, v_p, kw, nc, hd)?;
+        } else {
+            be.batch(&mut || {
+                be.ink_conv(s.k, l.convs[0].addr(), taps[0], hist(0), k_p, kw, nc, hd)?;
+                be.ink_conv(s.v, l.convs[1].addr(), taps[1], hist(1), v_p, kw, nc, hd)
+            })?;
+        }
         // Log-scaled positions sharpen the full-attention layers in a long context.
         let log_alpha = if ml.swa { 0.0 } else { c.log_alpha };
         let ring = ds.cap;
         if graph {
             let max_rows = ((pos / 64 + 1) * 64).min(ring);
-            be.batch(&mut || {
-                be.ink_clip_pos(s.q, l.q_clip.addr(), hd, nh, 1, c.qk_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)?;
-                be.ink_clip_pos(s.k, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, ds.k.addr(), ring, s.pos, 0.0, 1.0)?;
-                be.ink_clip_pos_v(s.v, 0, hd, nkv, 1, 0.0, c.eps, 1.0, ds.v.addr(), ring, s.pos, 0.0, 1.0)?;
-                be.ink_clip_pos(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)
-            })?;
-            be.ink_attn_pos(s.q, s.r, s.sink, s.og, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, max_rows, ring, s.pos, nh, nkv, hd, nr, c.rel_extent)?;
+            if fused {
+                be.ink_prep_qkvr(s.q, r_p, k_p, v_p, l.q_clip.addr(), l.rel_clip.addr(), ds.k.addr(), ds.v.addr(), s.pos,
+                    hd, nh, nkv, nr, c.qk_clip, c.rel_clip, c.eps, ring, log_alpha, c.log_floor)?;
+            } else {
+                be.batch(&mut || {
+                    be.ink_clip_pos(s.q, l.q_clip.addr(), hd, nh, 1, c.qk_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)?;
+                    be.ink_clip_pos(k_p, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, ds.k.addr(), ring, s.pos, 0.0, 1.0)?;
+                    be.ink_clip_pos_v(v_p, 0, hd, nkv, 1, 0.0, c.eps, 1.0, ds.v.addr(), ring, s.pos, 0.0, 1.0)?;
+                    be.ink_clip_pos(r_p, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)
+                })?;
+            }
+            be.ink_attn_pos(s.q, r_p, s.sink, gate_p, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, max_rows, ring, s.pos, nh, nkv, hd, nr, c.rel_extent)?;
         } else {
             let (rows, at) = if ml.swa { ((pos + 1).min(c.n_swa), pos % c.n_swa) } else { (pos + 1, pos) };
             be.batch(&mut || {
                 be.ink_clip_n(s.q, l.q_clip.addr(), hd, nh, 1, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)?;
-                be.ink_clip_n(s.k, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, ds.k.addr(), at, ring, 0, 0.0, 1.0)?;
-                be.ink_clip_n_v(s.v, 0, hd, nkv, 1, 0.0, c.eps, 1.0, ds.v.addr(), at, ring, 0, 0.0, 1.0)?;
-                be.ink_clip_n(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)
+                be.ink_clip_n(k_p, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, ds.k.addr(), at, ring, 0, 0.0, 1.0)?;
+                be.ink_clip_n_v(v_p, 0, hd, nkv, 1, 0.0, c.eps, 1.0, ds.v.addr(), at, ring, 0, 0.0, 1.0)?;
+                be.ink_clip_n(r_p, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)
             })?;
-            be.ink_attn(s.q, s.r, s.sink, s.og, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, rows, at, nh, nkv, hd, nr, c.rel_extent)?;
+            be.ink_attn(s.q, r_p, s.sink, gate_p, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, rows, at, nh, nkv, hd, nr, c.rel_extent)?;
         }
         be.gemv(w(&ml.wo), s.att, s.proj)?;
         if let Some(p) = ml.lora.as_ref().and_then(|l| l.o.as_ref()) {
-            let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
-            lora_proj(be, d, p, s.att, ml.wo.cols, s.proj, 1, true, tmp, delta)?;
+            if lora_fused {
+                let (pa, pb) = (d.tensor(p.a_gpu.unwrap()).clone(), d.tensor(p.b_gpu.unwrap()).clone());
+                be.gemv(&pa, s.att, self.lora_tmp.addr())?;
+                be.gemv_f_add(&pb, self.lora_tmp.addr(), s.proj)?;
+            } else {
+                let (tmp, delta) = (self.lora_tmp.addr(), self.lora_delta.addr());
+                lora_proj(be, d, p, s.att, ml.wo.cols, s.proj, 1, true, tmp, delta)?;
+            }
         }
-        be.ink_conv(s.proj, l.convs[2].addr(), 0, hist(2), s.x, n, nc, hd)?;
         // The first layer of each block starts a new residual stream; the earlier one joins the mixed blocks.
-        if ip % c.block_size == 0 {
-            be.dtod(&self.scr, (s.cur - o) as usize, &self.scr, (s.blocks - o) as usize + 4 * *nb * n, 4 * n)?;
-            *nb += 1;
+        if fused {
+            let first = ip % c.block_size == 0;
+            be.ink_conv_res(s.proj, l.convs[2].addr(), 0, hist(2), if first { 0 } else { s.cur }, s.x, n, nc, hd)?;
+            if first {
+                be.dtod(&self.scr, (s.cur - o) as usize, &self.scr, (s.blocks - o) as usize + 4 * *nb * n, 4 * n)?;
+                *nb += 1;
+            }
         } else {
-            be.add(s.x, s.cur, n)?;
+            be.ink_conv(s.proj, l.convs[2].addr(), 0, hist(2), s.x, n, nc, hd)?;
+            if ip % c.block_size == 0 {
+                be.dtod(&self.scr, (s.cur - o) as usize, &self.scr, (s.blocks - o) as usize + 4 * *nb * n, 4 * n)?;
+                *nb += 1;
+            } else {
+                be.add(s.x, s.cur, n)?;
+            }
         }
-        be.ink_mix(s.blocks, *nb, s.x, l.ffn_query.addr(), 1, s.h, n)?;
+        if mix_par && (1..=4).contains(&*nb) {
+            be.ink_mix_par(s.blocks, *nb, s.x, l.ffn_query.addr(), 1, s.mix_w, s.h, n, 1)?;
+        } else {
+            be.ink_mix(s.blocks, *nb, s.x, l.ffn_query.addr(), 1, s.h, n)?;
+        }
         let mut h = s.h;
         if msgs {
             let at = |b: &Buf, cols: usize| b.addr() + 2 * (3 * rank * cols) as u64;
@@ -2070,8 +2137,12 @@ impl Device {
         let (c, ds, s) = (&m.cfg, &self.slots[il], self.s);
         let (n, hd, nc) = (c.n_embd, c.head_dim, c.n_conv);
         let hist3 = ds.hist.addr() + f(hists(c).0[3]);
-        be.ink_conv(s.acc, self.layers[ip].convs[3].addr(), 0, hist3, s.acc, n, nc, hd)?;
-        be.add(s.x, s.acc, n)?;
+        if be.ink_fused() && std::env::var_os("STRATA_INK_NO_FUSE").is_none() {
+            be.ink_conv_res(s.acc, self.layers[ip].convs[3].addr(), 0, hist3, s.x, s.x, n, nc, hd)?;
+        } else {
+            be.ink_conv(s.acc, self.layers[ip].convs[3].addr(), 0, hist3, s.acc, n, nc, hd)?;
+            be.add(s.x, s.acc, n)?;
+        }
         (self.s.cur, self.s.x) = (s.x, s.cur);
         Ok(())
     }

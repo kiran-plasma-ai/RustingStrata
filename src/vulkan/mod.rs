@@ -52,6 +52,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("gemmi_s2", include_bytes!("spv/gemmi_s2.spv")),
     ("gemmi_s2_16", include_bytes!("spv/gemmi_s2_16.spv")),
     ("gemv_f", include_bytes!("spv/gemv_f.spv")),
+    ("gemv_f_add", include_bytes!("spv/gemv_f_add.spv")),
     ("gemv_q", include_bytes!("spv/gemv_q.spv")),
     ("hadamard", include_bytes!("spv/hadamard.spv")),
     ("hc_mix", include_bytes!("spv/hc_mix.spv")),
@@ -69,12 +70,17 @@ const SPV: &[(&str, &[u8])] = &[
     ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
+    ("ink_conv2", include_bytes!("spv/ink_conv2.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
+    ("ink_conv_res", include_bytes!("spv/ink_conv_res.spv")),
     ("ink_ctrl_gate", include_bytes!("spv/ink_ctrl_gate.spv")),
     ("ink_ctrl_out", include_bytes!("spv/ink_ctrl_out.spv")),
     ("ink_ffn_sum", include_bytes!("spv/ink_ffn_sum.spv")),
     ("ink_ffn_sum_mb", include_bytes!("spv/ink_ffn_sum_mb.spv")),
     ("ink_mix", include_bytes!("spv/ink_mix.spv")),
+    ("ink_mix_apply", include_bytes!("spv/ink_mix_apply.spv")),
+    ("ink_mix_w", include_bytes!("spv/ink_mix_w.spv")),
+    ("ink_prep_qkvr", include_bytes!("spv/ink_prep_qkvr.spv")),
     ("ink_route", include_bytes!("spv/ink_route.spv")),
     ("ink_slots", include_bytes!("spv/ink_slots.spv")),
     ("kv_store", include_bytes!("spv/kv_store.spv")),
@@ -352,6 +358,19 @@ struct State {
 /// Owner of one `Buf`: the buffer and its memory, freed on drop.
 struct Mem { vk: Arc<Inner>, buf: vk::Buffer, mem: vk::DeviceMemory, addr: u64, device_bytes: usize }
 
+fn print_prof(st: &State, ts_period: f32) {
+    if let Some((_, _, tot)) = &st.prof {
+        let scale = ts_period as f64;
+        let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+        let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
+        eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", ts_period, all / 1e6);
+        for (n, (ticks, c)) in v {
+            let ns = *ticks as f64 * scale;
+            eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
+        }
+    }
+}
+
 impl Drop for Mem {
     fn drop(&mut self) {
         let mut st = self.vk.st();
@@ -367,16 +386,7 @@ impl Drop for Mem {
 impl Drop for Inner {
     fn drop(&mut self) {
         let st = self.st.get_mut().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, tot)) = &st.prof {
-            let scale = self.ts_period as f64;
-            let mut v: Vec<_> = tot.iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-            let all: f64 = v.iter().filter(|(k, _)| k.as_str() != "_barrier_gap").map(|x| x.1.0 as f64 * scale).sum();
-            eprintln!("vulkan prof (timestampPeriod = {:.2} ns, active kernel sum = {:.2} ms):", self.ts_period, all / 1e6);
-            for (n, (ticks, c)) in v {
-                let ns = *ticks as f64 * scale;
-                eprintln!("prof {n:24} {:9.2} ms {:5.1}% {c:7} calls {:8.2} us", ns / 1e6, ns * 100.0 / all.max(1.0), ns / 1e3 / (*c).max(1) as f64);
-            }
-        }
+        print_prof(st, self.ts_period);
         unsafe {
             let _ = self.dev.device_wait_idle();
             self.dev.destroy_buffer(st.staging.0, None);
@@ -1648,6 +1658,11 @@ impl Backend for Vk {
         self.run("argmax_rows", &[0, 0], [64, rows, 1], &[&x, &part, &out, &(n as u32)])?;
         self.run("argmax_rows", &[0, 1], [rows, 1, 1], &[&x, &part, &out, &(n as u32)])
     }
+    fn vk_prof_dump(&self) {
+        let mut st = self.0.st();
+        print_prof(&st, self.0.ts_period);
+        if let Some((_, _, tot)) = &mut st.prof { tot.clear(); }
+    }
     fn topk_rows(&self, x: u64, n: usize, rows: usize, k: usize) -> anyhow::Result<Option<Vec<(u32, f32)>>> {
         const PARTS: usize = 32;
         const MAX_K: usize = 32;
@@ -1702,6 +1717,44 @@ impl Backend for Vk {
     }
     fn ink_mix_n(&self, blocks: u64, nb: usize, cur: u64, q: u64, nq: usize, out: u64, n: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ink_mix", &[], [nq, nt, 1], &[&blocks, &cur, &q, &out, &(nb as u32), &(n as u32), &(nt as u32)])
+    }
+    fn ink_mix_par(&self, blocks: u64, nb: usize, cur: u64, q: u64, nq: usize, w: u64, out: u64, n: usize, nt: usize) -> anyhow::Result<()> {
+        let mut spec = [0u32; 18];
+        spec[17] = nb as u32;
+        self.run("ink_mix_w", &spec, [nq, nt, 1], &[&blocks, &cur, &q, &w, &(nb as u32), &(n as u32), &(nt as u32)])?;
+        let cgw = n.div_ceil(256);
+        self.run("ink_mix_apply", &[], [nq * cgw, nt, 1], &[&blocks, &cur, &w, &out, &(nb as u32), &(n as u32), &(nt as u32), &(cgw as u32)])
+    }
+    fn gemv_f_add3(&self, w0: &GpuTensor, w1: &GpuTensor, w2: &GpuTensor, x: u64, y0: u64, y1: u64, y2: u64) -> anyhow::Result<()> {
+        ensure!(w0.ty == GgmlType::F32 && w1.ty == GgmlType::F32 && w2.ty == GgmlType::F32, "gemv_f_add3: F32 weights only");
+        let rows = w0.rows + w1.rows + w2.rows;
+        let wpb = if rows >= 4096 { 8 } else { 1 };
+        self.run("gemv_f_add", &[0, 0, 1024, 0, 0, 1, 32 * wpb as u32], [rows.div_ceil(wpb), 1, 1],
+            &[&w0.ptr, &w1.ptr, &w2.ptr, &x, &y0, &y1, &y2, &(w0.cols as u32), &(w0.cols as u32),
+              &(w0.rows as u32), &(w1.rows as u32), &(w2.rows as u32), &w0.scale, &w1.scale, &w2.scale])
+    }
+    fn gemv_f_add(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
+        ensure!(w.ty == GgmlType::F32, "gemv_f_add: F32 weights only");
+        let wpb = if w.rows >= 4096 { 8 } else { 1 };
+        self.run("gemv_f_add", &[0, 0, 1024, 0, 0, 1, 32 * wpb as u32], [w.rows.div_ceil(wpb), 1, 1],
+            &[&w.ptr, &0u64, &0u64, &x, &y, &0u64, &0u64, &(w.cols as u32), &(w.cols as u32),
+              &(w.rows as u32), &0u32, &0u32, &w.scale, &1.0f32, &1.0f32])
+    }
+    fn ink_fused(&self) -> bool { true }
+    fn ink_conv2(&self, k: u64, v: u64, wk: u64, wv: u64, tk: u64, tv: u64, hk: u64, hv: u64, ok: u64, ov: u64,
+                 n: usize, nc: usize, per: usize) -> anyhow::Result<()> {
+        self.run("ink_conv2", &[], [(2 * n).div_ceil(256), 1, 1], &[&k, &v, &wk, &wv, &tk, &tv, &hk, &hv, &ok, &ov, &(n as u32), &(nc as u32), &(per as u32)])
+    }
+    fn ink_conv_res(&self, cur: u64, w: u64, taps: u64, hist: u64, res: u64, out: u64, n: usize, nc: usize, per: usize) -> anyhow::Result<()> {
+        self.run("ink_conv_res", &[], [n.div_ceil(256), 1, 1], &[&cur, &w, &taps, &hist, &res, &out, &(n as u32), &(nc as u32), &(per as u32)])
+    }
+    fn ink_prep_qkvr(&self, q: u64, r: u64, k: u64, v: u64, q_clip: u64, r_clip: u64, dk: u64, dv: u64, pos: u64,
+                     hd: usize, nh: usize, nkv: usize, nr: usize, qk_thr: f32, rel_thr: f32, v_eps: f32, ring: usize,
+                     log_alpha: f32, log_floor: f32) -> anyhow::Result<()> {
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        self.run("ink_prep_qkvr", &[], [2 * nh + 2 * nkv, 1, 1],
+            &[&q, &r, &k, &v, &q_clip, &r_clip, &dk, &dv, &pos, &(hd as u32), &(nh as u32), &(nkv as u32), &(nr as u32),
+              &qk_thr, &rel_thr, &v_eps, &(ring.max(1) as u32), &log_alpha, &fl])
     }
     fn ink_ctrl_n(&self, down: u64, gain: u64, forget: u64, cur: u64, nins: usize, msg: u64, gate: u64, out: u64, n: usize, rank: usize, count: usize, nt: usize) -> anyhow::Result<()> {
         self.run("ink_ctrl_gate", &[], [rank, count, nt], &[&down, &cur, &msg, &gate, &(nins as u32), &(n as u32), &(rank as u32), &(nt as u32)])?;
