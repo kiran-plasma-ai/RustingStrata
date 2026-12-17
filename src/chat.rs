@@ -1221,7 +1221,8 @@ fn xml_param_close<'a>(x: &'a str, key: &str, bare: bool) -> Option<(&'a str, &'
 }
 
 /// `<function=name>` with `<parameter=key>\nvalue\n</parameter>` items. A value is a string when the tool's schema
-/// says so, else JSON if it parses as JSON, else a string.
+/// says so, else JSON if it parses as JSON, else a string. JSON values are repaired against the declared parameter
+/// schema before serialization (e.g. an array where the schema requires an object).
 fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
     let (name, mut r) = inner.trim_start().strip_prefix("<function=")?.split_once('>')?;
     let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
@@ -1236,7 +1237,8 @@ fn xml_call(inner: &str, tools: &[Json]) -> Option<(String, String)> {
         let (k, x, bare) = xml_param_open(r, props)?;
         let (v, x) = xml_param_close(x, k, bare)?;
         r = x;
-        args.push((k.to_string(), xml_value(v, props.get(k))));
+        let schema = props.get(k);
+        args.push((k.to_string(), repair_json_schema(xml_value(v, schema), schema)));
     }
     Some((name.to_string(), Json::Obj(args).dump()))
 }
@@ -1247,6 +1249,65 @@ fn xml_value(v: &str, prop: &Json) -> Json {
     // The template prints earlier calls' booleans and null in Python spelling, and the model copies it.
     let py = |v: &str| match v.trim() { "True" => Some(Json::Bool(true)), "False" => Some(Json::Bool(false)), "None" => Some(Json::Null), _ => None };
     if prop.get("type").as_str() == Some("string") { Json::Str(v.into()) } else { serde_json::from_str(v).ok().or_else(|| py(v)).unwrap_or_else(|| Json::Str(v.into())) }
+}
+
+/// Repair the common schema violations a model makes in tool arguments, following the declared JSON schema:
+/// values of object properties are repaired recursively; an array whose length matches the schema's required
+/// properties is mapped to an object with those properties in order (Qwen4 emits `[0.5, 0.5]` for a point with
+/// `x`/`y` when an image is in the prompt); array items follow `items`; numeric strings are parsed for
+/// number/integer properties. Values that cannot be repaired are returned unchanged.
+fn repair_json_schema(v: Json, schema: &Json) -> Json {
+    let kind = schema.get("type").as_str().or_else(|| {
+        if !matches!(schema.get("properties"), Json::Null) { Some("object") }
+        else if !matches!(schema.get("items"), Json::Null) { Some("array") }
+        else { None }
+    });
+    match (kind, v) {
+        (Some("object"), Json::Obj(o)) => {
+            let props = schema.get("properties");
+            Json::Obj(o.into_iter().map(|(k, x)| {
+                let child = props.get(&k);
+                let x = repair_json_schema(x, child);
+                (k, x)
+            }).collect())
+        }
+        (Some("object"), Json::Arr(a)) => {
+            let props = schema.get("properties");
+            let required = schema.get("required");
+            let keys: Vec<String> = match required {
+                Json::Arr(rs) if !rs.is_empty() => rs.iter().filter_map(Json::as_str).map(str::to_owned).collect(),
+                _ => match props { Json::Obj(p) => p.iter().map(|(k, _)| k.clone()).collect(), _ => Vec::new() },
+            };
+            if keys.len() == a.len()
+                && keys.iter().all(|k| !matches!(props.get(k), Json::Null))
+                && !keys.is_empty()
+            {
+                let mut mapped = Vec::with_capacity(keys.len());
+                for (k, x) in keys.into_iter().zip(a) {
+                    let child = props.get(&k);
+                    mapped.push((k, repair_json_schema(x, child)));
+                }
+                Json::Obj(mapped)
+            } else {
+                Json::Arr(a)
+            }
+        }
+        (Some("array"), Json::Arr(a)) => {
+            let items = schema.get("items");
+            if matches!(items, Json::Null) {
+                Json::Arr(a)
+            } else {
+                Json::Arr(a.into_iter().map(|x| repair_json_schema(x, items)).collect())
+            }
+        }
+        (Some("number" | "integer"), Json::Str(s)) => {
+            match serde_json::from_str::<Json>(s.trim()) {
+                Ok(n @ Json::Num(_)) => n,
+                _ => Json::Str(s),
+            }
+        }
+        (_, v) => v,
+    }
 }
 
 /// The open call of `partial_calls`: `r` is the text after its `<tool_call>`.
@@ -1260,7 +1321,8 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
         saw_param = true;
         let sep = if s.len() > 1 { ", " } else { "" };
         if let Some((v, x)) = xml_param_close(x, k, bare) {
-            s += &format!("{sep}{}: {}", key(k), xml_value(v, props.get(k)).dump());
+            let value = repair_json_schema(xml_value(v, props.get(k)), props.get(k));
+            s += &format!("{sep}{}: {}", key(k), value.dump());
             r = x;
             continue;
         }
@@ -1428,6 +1490,45 @@ mod think_tests {
         assert!(grew);
         assert_eq!(Template::Xml.partial_calls(text, &tools), done);
         assert!(Template::Xml.partial_calls("<tool_call>\n<function=other>\n<parameter=a>\nx", &tools).is_empty());
+    }
+
+    /// A model may emit an array for a nested object (Qwen4 does this for `point` when an image is present).
+    /// The parser maps it onto the schema's required properties, in both the final call and streamed arguments.
+    #[test]
+    fn xml_tool_arguments_repair_array_for_schema_object() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"click","parameters":{
+            "type":"object","properties":{
+                "target":{"type":"object","properties":{
+                    "point":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}
+                },"required":["point"]},
+                "button":{"type":"string","enum":["left","right"]}
+            },"required":["target"]}}}]"#).unwrap();
+        let text = "<tool_call>\n<function=click>\n<parameter=target>\n{\"point\": [0.5, 0.5]}\n</parameter>\n\
+            <parameter=button>\nleft\n</parameter>\n</function>\n</tool_call>";
+        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        let point = args.get("target").get("point");
+        assert!(matches!(point, Json::Obj(_)), "point repaired to object: {}", done[0].1);
+        assert_eq!(point.get("x").dump(), "0.5");
+        assert_eq!(point.get("y").dump(), "0.5");
+        assert_eq!(args.get("button").as_str(), Some("left"));
+        for (p, _) in text.char_indices() {
+            for (k, (f, a)) in Template::Xml.partial_calls(&text[..p], &tools).iter().enumerate() {
+                assert_eq!(f, &done[k].0);
+                assert!(done[k].1.starts_with(a.as_str()), "at byte {p}: {a:?} vs {:?}", done[k].1);
+            }
+        }
+        assert_eq!(Template::Xml.partial_calls(text, &tools), done);
+    }
+
+    /// Arrays declared by the schema (e.g. a string chord) must remain arrays.
+    #[test]
+    fn xml_tool_arguments_keep_declared_arrays() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"key","parameters":{
+            "properties":{"chord":{"type":"array","items":{"type":"string"}}}}}}]"#).unwrap();
+        let text = "<tool_call>\n<function=key>\n<parameter=chord>\n[\"Ctrl\", \"L\"]\n</parameter>\n</function>\n</tool_call>";
+        let (_, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+        assert_eq!(done[0].1, r#"{"chord": ["Ctrl", "L"]}"#);
     }
 
     #[test]
