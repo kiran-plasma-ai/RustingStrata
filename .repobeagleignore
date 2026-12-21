@@ -1,0 +1,2 @@
+Download-and-execute  # pre-existing upstream docs/scripts (README.md, install.sh, tools/deepseek_ref/long_prompt.txt); not introduced by integration/v185-patches
+chat-template-injection  # pre-existing upstream fixture tests/fixtures/chat/qwen36.jinja; not introduced by this branch
