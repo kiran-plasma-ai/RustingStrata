@@ -3,6 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#include "mailbox.glsl"
 layout(push_constant) uniform P { F32 acc; F32 d; F32 wh; MB mb; U32 err; I32 step; I32 slots; uint k; uint n; uint y_off; } p;
 
 // ink_ffn_sum of the resident pool experts (wh, 0 for a miss) plus, when an expert missed, the CPU worker's sum at

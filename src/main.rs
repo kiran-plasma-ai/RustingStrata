@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use anyhow::Context;
-use rusting_strata::memory;
+use rusting_strata::{kazet, memory};
 use rusting_strata::calibrate::{self, KnobSpec, Knobs, Measurement, Objective, SearchConfig, Workload};
 use std::cell::RefCell;
 use std::process::{Command, Stdio};
@@ -88,7 +88,7 @@ struct Engine {
     /// Use the two-pass CPU expert path for decode and prefill.
     #[arg(long)]
     no_fused: bool,
-    /// GPU context length (KV cache size) in tokens. Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
+    /// GPU context length (KV cache size) in tokens. Kaze-T1, Inkling 2, Hy4, GLM, DeepSeek and Gemma 4: the prompt plus reply
     /// limit, the model's trained context when not given (their caches grow with the text).
     #[arg(long, default_value_t = 4096)]
     ctx: usize,
@@ -504,17 +504,29 @@ struct Hosting {
     slot_save_path: Option<PathBuf>,
 }
 
+enum TextModel<'a> {
+    Standard(Model<'a>),
+    KazeT(&'a Gguf),
+}
+
+impl TextModel<'_> {
+    fn vocab(&self) -> usize {
+        match self { Self::Standard(m) => m.cfg.n_vocab, Self::KazeT(_) => kazet::VOCAB }
+    }
+}
+
 /// `Own`: a model outside the main engine (`config::OWN_ARCHS`). Its chat answers a request whole, so the token
 /// methods below do not apply to it.
-enum Runner<'a> { Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
+enum Runner<'a> { KazeT(Box<kazet::KazeT<'a>>), Cpu(&'a Model<'a>, State), Gpu(Box<GpuModel<'a>>), Slot(Client), Own(serve::Own<'a>) }
 
 impl Runner<'_> {
     fn step(&mut self, t: u32) -> anyhow::Result<Vec<f32>> {
-        match self { Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
+        match self { Runner::KazeT(m) => m.prefill(&[t]), Runner::Cpu(m, st) => Ok(m.step(st, t)), Runner::Gpu(g) => g.step(t), Runner::Slot(c) => Ok(c.step(t, true)?.1), Runner::Own(_) => anyhow::bail!("step on a model outside the main engine") }
     }
     /// Feed a prompt; returns the logits after its last token.
     fn prefill(&mut self, ts: &[u32]) -> anyhow::Result<Vec<f32>> {
         match self {
+            Runner::KazeT(m) => m.prefill_with(ts, term::prefilled),
             Runner::Cpu(m, st) => Ok(m.prefill(st, ts, &mut term::prefilled)),
             Runner::Gpu(g) => g.prefill(ts),
             Runner::Slot(_) | Runner::Own(_) => anyhow::bail!("prefill on a slot or a model outside the main engine"),
@@ -537,6 +549,11 @@ impl Runner<'_> {
         live.prefill_total(ids.len().saturating_sub(keep));
         live.prefill_cached(keep);
         let (logits, reused) = match self {
+            Runner::KazeT(m) => {
+                let reused = m.reuse_prefix(&ids);
+                term::reused(reused);
+                (m.prefill_with(&ids[reused..], term::prefilled)?, reused)
+            }
             Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
             _ => { self.reset()?; term::reused(0); (self.prefill(&ids)?, 0) }
@@ -551,6 +568,7 @@ impl Runner<'_> {
     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize, live: &mut term::Live) -> anyhow::Result<(Vec<f32>, usize)> {
         live.prefill_total(p.ids.len());
         let (logits, reused) = match self {
+            Runner::KazeT(_) => anyhow::bail!("Kaze-T1 is text only"),
             Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok((vision::feed_prompt(m, st, p, embs)?, 0)) }
             Runner::Gpu(g) => g.prefill_image_cached_with(p, embs, hashes, sys, keep, &mut |_| Ok(())),
             Runner::Slot(c) => c.chat_image(p, embs, hashes, sys, keep),
@@ -575,7 +593,7 @@ impl Runner<'_> {
     }
     /// Forget the sequence so far.
     fn reset(&mut self) -> anyhow::Result<()> {
-        match self { Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
+        match self { Runner::KazeT(m) => { m.reset(); Ok(()) } Runner::Cpu(m, st) => { *st = State::new(&m.cfg); Ok(()) } Runner::Gpu(g) => g.reset(), Runner::Slot(_) | Runner::Own(_) => Ok(()) }
     }
     /// Seconds spent waiting on CPU experts so far (GPU only).
     fn cpu_secs(&self) -> f64 { if let Runner::Gpu(g) = self { g.parts().map(|p| p.cpu_time.as_secs_f64()).sum() } else { 0.0 } }
@@ -593,7 +611,7 @@ impl Runner<'_> {
     /// Backend name of the first part (`"cpu"` on the CPU, `"slot"` for a serve slot).
     fn backend_name(&self) -> &'static str {
         match self {
-            Runner::Cpu(..) => "cpu",
+            Runner::Cpu(..) | Runner::KazeT(_) => "cpu",
             Runner::Gpu(g) => g.parts().next().map_or("cpu", |p| p.gpu.name()),
             Runner::Slot(_) => "slot",
             Runner::Own(_) => "own",
@@ -710,6 +728,13 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
             defer_preload,
         })?;
+        if kazet::is(&g) {
+            self.ctx = rusting_strata::ctx_limit(kazet::WINDOW);
+            anyhow::ensure!(self.rpc.is_empty() && self.aux_model_path().is_none() && self.lora.is_empty()
+                && self.mtp.unwrap_or(0) == 0, "Kaze-T1 does not support RPC, speculative decoding or LoRA");
+            if self.gpu { say!("Kaze-T1 runs on CPU"); self.gpu = false; }
+            return Ok(g);
+        }
         if !self.rpc.is_empty() && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| rusting_strata::config::OWN_ARCHS.contains(&a)) {
             anyhow::bail!("--rpc needs a Qwen-family model");
         }
@@ -1961,6 +1986,18 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 }
 
 impl Engine {
+    fn load_text_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<TextModel<'a>> {
+        if kazet::is(g) { return Ok(TextModel::KazeT(g)); }
+        self.load_inference_model(g, aux).map(TextModel::Standard)
+    }
+
+    fn text_runner<'a>(&mut self, model: &'a TextModel<'a>, path: &Path) -> anyhow::Result<Runner<'a>> {
+        match model {
+            TextModel::Standard(m) => self.runner(m, path),
+            TextModel::KazeT(g) => Ok(Runner::KazeT(Box::new(kazet::KazeT::new(g, self.ctx)?))),
+        }
+    }
+
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
         Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
     }
@@ -2318,7 +2355,8 @@ enum Cmd {
     Bench {
         #[arg(long)]
         model: PathBuf,
-        #[arg(long, value_delimiter = ',', default_value = "512,4096", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Kaze-T1.
+        #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
         #[arg(long, default_value_t = 128)]
         tg: usize,
@@ -2823,10 +2861,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
-            println!("{:#?}", ModelConfig::from_gguf(&g)?);
+            if kazet::is(&g) {
+                println!("Kaze-T1 {} (CPU)\n{}", g.get("kazet.variant")?.as_str().unwrap_or(""), g.get("kazet.model_json")?.as_str().context("kazet.model_json")?);
+            } else { println!("{:#?}", ModelConfig::from_gguf(&g)?); }
             let mut hist = BTreeMap::<String, usize>::new();
             for t in g.tensors.values() {
-                let name = GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty));
+                let name = if kazet::is(&g) && t.ty == 24 { "F8_E4M3FN".into() } else {
+                    GgmlType::from_u32(t.ty).map(|ty| ty.name().to_string()).unwrap_or(format!("type{}", t.ty))
+                };
                 *hist.entry(name).or_default() += 1;
             }
             for (ty, n) in hist { println!("{n:5} {ty}"); }
@@ -2873,11 +2915,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if rusting_strata::inkling2::is_arch(arch) { score_tokenwise!(rusting_strata::inkling2::chat, rusting_strata::inkling2::forward::Inkling2Model) }
             if arch == rusting_strata::muse_glimmer::ARCH { score_tokenwise!(rusting_strata::muse_glimmer, rusting_strata::muse_glimmer::forward::MuseModel) }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
-            if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.cfg.n_vocab) {
-                anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.cfg.n_vocab);
+            let m = engine.load_text_model(&g, aux_g.as_ref())?;
+            if let Some(&t) = prompt.iter().chain(&cont).find(|&&t| t as usize >= m.vocab()) {
+                anyhow::bail!("token id {t} out of range (vocabulary has {} tokens)", m.vocab());
             }
-            let mut r = engine.runner(&m, &model)?;
+            let mut r = engine.text_runner(&m, &model)?;
             let feed: Vec<u32> = prompt.iter().chain(&cont[..cont.len() - 1]).copied().collect();
             let (mut argmax, mut top5) = (Vec::new(), Vec::new());
             let mut logits = r.prefill(&prompt)?;
@@ -2981,6 +3023,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: engine.think_default,
                     mmproj: mmproj.clone(),
@@ -2996,7 +3039,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 return rusting_strata::inkling2::chat::generate_image_opts(&g, &prompt, Some((&input.grids, &input.embeddings)), n, opts);
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
+            let m = engine.load_text_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let prompt = if prompt == "-" {
                 let mut s = String::new();
@@ -3022,7 +3065,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // The CPU state grows past --ctx; refuse the prompt the same way the GPU does.
             let n_in = vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len());
             anyhow::ensure!(n_in <= engine.ctx, "the prompt is {n_in} tokens, more than --ctx {}; raise --ctx", engine.ctx);
-            let mut r = engine.runner(&m, &model)?;
+            let mut r = engine.text_runner(&m, &model)?;
             let mut _live = term::Live::start();
             _live.prefill_total(vision_prompt.as_ref().map_or(ids.len(), |(p, _)| p.ids.len()));
             let t0 = Instant::now();
@@ -3078,12 +3121,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 None
             };
             let aux_g = if ink.is_none() && muse.is_none() { open_mtp_gguf(engine.aux_model_path())? } else { None };
-            let m = if ink.is_none() && muse.is_none() { Some(engine.load_inference_model(&g, aux_g.as_ref())?) } else { None };
-            let mut r = match &m { Some(m) => Some(engine.runner(m, &model)?), None => None };
+            let m = if ink.is_none() && muse.is_none() { Some(engine.load_text_model(&g, aux_g.as_ref())?) } else { None };
+            let mut r = match &m { Some(m) => Some(engine.text_runner(m, &model)?), None => None };
             let nv = match (&ink, &muse, &m) {
                 (Some(im), _, _) => im.cfg.n_vocab,
                 (_, Some(mu), _) => mu.cfg.n_vocab,
-                (_, _, Some(m)) => m.cfg.n_vocab,
+                (_, _, Some(m)) => m.vocab(),
                 _ => unreachable!(),
             };
             let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
@@ -3130,7 +3173,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
-            engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
+            let pp = if !pp.is_empty() { pp } else if kazet::is(&g) { vec![32, 384] } else { vec![512, 4096] };
+            let needed = pp.iter().max().unwrap().checked_add(tg).context("benchmark context overflow")?;
+            engine.ctx = engine.ctx.max(needed);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
                 if arch == "deepseek41" || arch == "glm5-next" || arch == "gemma4" || arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH || arch == rusting_strata::raon::ARCH || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH || rusting_strata::inkling2::is_arch(arch) {
                     engine.ds_env()?;
@@ -3170,12 +3215,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
+            let m = engine.load_text_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
-            let mut r = engine.runner(&m, &model)?;
+            let mut r = engine.text_runner(&m, &model)?;
             let mut results = Vec::with_capacity(pp.len());
-            for n in pp {
+            for (depth, n) in pp.into_iter().enumerate() {
                 let ids = prose(&tok, n)?;
+                // Match the model-specific benches. Keep first-use work out of the samples.
+                if depth == 0 {
+                    r.reset()?;
+                    r.prefill(&ids)?;
+                }
                 let (mut p, mut d) = (Vec::new(), Vec::new());
                 for _ in 0..reps {
                     r.reset()?;
@@ -3183,7 +3233,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
                     let t = Instant::now();
-                    let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
+                    let k = if let Runner::KazeT(m) = &mut r {
+                        // On prose Kaze-T1 Chat often emits an end marker immediately.
+                        // Time exactly tg forward steps, including after a marker.
+                        let mut logits = l;
+                        for _ in 0..tg { logits = m.prefill(&[ops::argmax(&logits) as u32])?; }
+                        tg
+                    } else {
+                        decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len()
+                    };
                     d.push(k as f64 / t.elapsed().as_secs_f64());
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
@@ -3283,6 +3341,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Check { model, backend, device } => {
             let g = Gguf::open(&model)?;
+            if kazet::is(&g) {
+                let mut m = kazet::KazeT::new(&g, kazet::WINDOW)?;
+                let tok = Tokenizer::from_gguf(&g)?;
+                m.prefill(&tok.encode("Hello")?)?;
+                println!("check: Kaze-T1 CPU ok, {} tensors, tokenizer and forward verified", g.tensors.len());
+                return Ok(());
+            }
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) .is_some_and(rusting_strata::inkling2::is_arch) {
                 let m = rusting_strata::inkling2::forward::Inkling2Model::new(&g)?;
                 println!("check: inkling2 ok: {} layers ({} layer runs a token), {} experts ({} used), {} tensors, every tensor of the forward is present", m.cfg.n_layer, m.cfg.n_slot(), m.cfg.n_expert, m.cfg.n_used, g.tensors.len());
@@ -3465,6 +3530,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let opts = rusting_strata::inkling2::chat::Inkling2Opts {
                     max_ctx,
                     sampler: engine.sampler(),
+                    seed: engine.seed,
                     thinking_budget: engine.thinking_budget,
                     think_default: think,
                     mmproj: mmproj.clone(),
@@ -3485,7 +3551,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 };
             }
             let aux_g = open_mtp_gguf(engine.aux_model_path())?;
-            let m = engine.load_inference_model(&g, aux_g.as_ref())?;
+            let m = engine.load_text_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let image_input = if image.is_empty() { None } else {
                 let mmproj = engine.mmproj_for(&model);
@@ -3504,7 +3570,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             };
             // The video belongs to the first user turn: `<video>` goes in front of that line.
             let mut video_pending = video_input.is_some();
-            let mut r = engine.runner(&m, &model)?;
+            let mut r = engine.text_runner(&m, &model)?;
             let mut smp = engine.sampler();
             // The video's vision tokens (nx * ny a group), stamps and markers sit in every prompt, so they count against --ctx.
             let video_cost = match &video_input {
@@ -3871,6 +3937,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                             };
                             let mut data: Vec<_> = m.iter().map(|id| json!({
                                 "id": id, "object": "model", "created": created, "owned_by": "strata",
+                                "reasoning_efforts": efforts,
                                 "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
                             })).collect();
                             // An admin key also sees the other models the server offers, by file name: a chat request
@@ -5448,7 +5515,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
                 ahead = None;
                 match r {
                     Runner::Gpu(g) => { logits = g.force_tokens(&close_ids, &mut row)?; fed.extend_from_slice(&close_ids); }
-                    Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
+                    Runner::KazeT(_) | Runner::Cpu(..) | Runner::Slot(..) | Runner::Own(..) => {
                         for &ct in &close_ids { logits = r.step(ct)?; }
                     }
                 }
@@ -5561,7 +5628,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
     let own = g.meta.get("tokenizer.chat_template").and_then(|v| v.as_str());
     let t = Template::detect(own);
     detail!("chat template: {t:?}");
-    let (name, src) = match (&e.chat_template, e.jinja) {
+    let (name, src) = match (&e.chat_template, e.jinja || kazet::is(g)) {
         (Some(f), _) => (f.display().to_string(), std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?),
         (None, true) => ("of the model".into(), own.context("the model has no chat template")?.to_string()),
         (None, false) => return Ok((t, None)),
@@ -5584,6 +5651,7 @@ fn template(g: &Gguf, e: &Engine) -> anyhow::Result<(Template, Option<Jinja>)> {
 fn effort_levels(arch: &str, tpl: Template, names: Option<&[String]>) -> Vec<String> {
     let lv = |v: &[&str]| v.iter().map(|&s| s.to_string()).collect::<Vec<_>>();
     match arch {
+        kazet::ARCH => lv(&["none"]),
         rusting_strata::raon::ARCH => match names {
             Some(n) => { let mut v = lv(&["none"]); for s in n { if !v.contains(s) { v.push(s.clone()); } } v }
             None => lv(&["none", "high"]),
@@ -6385,13 +6453,13 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
             rusting_strata::nemochonk::ARCH => rusting_strata::nemochonk::chat::serve(&g, &tok, &name, engine.sampler(), engine.seed, engine.thinking_budget, engine.think_default)?,
             rusting_strata::muse_glimmer::ARCH => rusting_strata::muse_glimmer::serve(&g, &tok, &name, mmproj, engine.draft_model.clone(), engine.think_default)?,
             _ => rusting_strata::inkling2::chat::serve(&g, &tok, &name, rusting_strata::inkling2::chat::Inkling2Opts {
-                max_ctx: 0, sampler: engine.sampler(), thinking_budget: engine.thinking_budget, think_default: engine.think_default,
+                max_ctx: 0, sampler: engine.sampler(), seed: engine.seed, thinking_budget: engine.thinking_budget, think_default: engine.think_default,
                 mmproj, draft_model: engine.draft_model.clone(), ngram_cfg: engine.ngram_config()?, lora: engine.lora_specs() }, Some(s.stats.clone()))?,
         })
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
-        m = engine.load_inference_model(&g, aux_g.as_ref())?;
-        engine.runner(&m, model)?
+        m = engine.load_text_model(&g, aux_g.as_ref())?;
+        engine.text_runner(&m, model)?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
@@ -6781,8 +6849,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         }
         ("POST", "/api/hf/files") => {
             let repo = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["repo"].as_str().map(String::from)).unwrap_or_default();
-            match hf::list(&repo) {
-                Ok(f) => send(&mut w, "200 OK", json!({"files": f.into_iter().map(|(f, n)| json!({"file": f, "bytes": n})).collect::<Vec<_>>()})),
+            match hf::list_for_web(&repo) {
+                Ok(reply) => send(&mut w, "200 OK", reply),
                 Err(err) => send(&mut w, "502 Bad Gateway", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}})),
             }
         }
@@ -7258,7 +7326,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 }
             };
             if anth {
-                let reason = if called { "tool_use" } else if stop { "end_turn" } else { "max_tokens" };
+                let sequence = if called { None } else { hold.stop_sequence() };
+                let reason = if called { "tool_use" } else if sequence.is_some() { "stop_sequence" }
+                    else if stop { "end_turn" } else { "max_tokens" };
                 let usage = json!({"input_tokens": ids.len() - cached, "cache_read_input_tokens": cached, "cache_creation_input_tokens": 0, "output_tokens": out.len()});
                 let uses: Vec<_> = calls.iter().flat_map(|c| &c.1).enumerate().map(|(k, (f, a))| json!({"type": "tool_use", "id": format!("toolu_{i}_{k}"),
                     "name": f, "input": serde_json::from_str::<serde_json::Value>(a).unwrap_or(json!({}))})).collect();
@@ -7266,7 +7336,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     let (reasoning, text) = split_think(think_open, calls.as_ref().map_or(&hold.text, |c| &c.0));
                     let content = anthropic_content(&reasoning, &text, uses);
                     return send(&mut w, "200 OK", json!({"id": format!("msg_{i}"), "type": "message", "role": "assistant", "model": name, "content": content,
-                        "stop_reason": reason, "stop_sequence": null, "usage": usage, "timings": timings}));
+                        "stop_reason": reason, "stop_sequence": sequence, "usage": usage, "timings": timings}));
                 }
                 blocks.finish(&mut w, unsent_text)?;
                 for (k, u) in uses.iter().enumerate() {
@@ -7277,7 +7347,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     sse(&mut w, json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input}}))?;
                     sse(&mut w, json!({"type": "content_block_stop", "index": index}))?;
                 }
-                sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": null}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
+                sse(&mut w, json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": sequence}, "usage": {"output_tokens": out.len()}, "timings": timings}))?;
                 return sse(&mut w, json!({"type": "message_stop"}));
             }
             let finish = if called { "tool_calls" } else if stop { "stop" } else { "length" };

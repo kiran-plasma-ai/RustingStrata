@@ -3,6 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 layout(local_size_x = 256) in;
 #include "common.glsl"
+#include "mailbox.glsl"
 layout(push_constant) uniform P { I32 ids; F32 wts; I32 table; I32 slots; F32 wh; F32 h; MB mb; I32 step; uint nh; uint h_off; uint k; } p;
 
 // Inkling 2 expert pool lookup after ink_route: slots[j] = table[ids[j]] (-1 = CPU), wh[j] = weight on a hit else 0.

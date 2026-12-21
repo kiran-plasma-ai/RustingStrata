@@ -93,7 +93,7 @@ fn pre_regexes(pre: &str) -> Option<&'static [&'static str]> {
         "flint" => &FLINT_RE,
         "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
         "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
-        "inkling2" | "gigachat4" => &[GPT4O_RE],
+        "inkling2" | "gigachat4" | "llama4" => &[GPT4O_RE],
         "raon" => &[RAON_RE],
         "tekken-num3" => &[TEKKEN_NUM3_RE],
         _ => return None,
@@ -104,6 +104,7 @@ impl Tokenizer {
     /// Whether `g`'s tokenizer metadata (`tokenizer.ggml.model` and `tokenizer.ggml.pre`), when present,
     /// is supported by `from_gguf`. Omitted keys remain allowed for minimal header-only test fixtures.
     pub fn supports_gguf(g: &Gguf) -> bool {
+        if crate::kazet::is(g) { return g.meta.get("kazet.tokenizer_json").and_then(|v| v.as_str()).is_some(); }
         let Some(val) = g.meta.get("tokenizer.ggml.model") else { return true };
         let Some(model) = val.as_str() else { return false };
         if model == "gemma4" { return true; }
@@ -115,6 +116,20 @@ impl Tokenizer {
     }
 
     pub fn from_gguf(g: &Gguf) -> anyhow::Result<Tokenizer> {
+        if crate::kazet::is(g) {
+            let json = g.get("kazet.tokenizer_json")?.as_str().context("kazet.tokenizer_json")?;
+            let inner: tokenizers::Tokenizer = serde_json::from_str(json).context("invalid KazeT tokenizer")?;
+            let vocab = crate::kazet::VOCAB;
+            anyhow::ensure!(inner.get_vocab_size(true) == vocab, "invalid KazeT vocabulary");
+            for (i, marker) in ["<|user|>", "<|assistant|>", "<|system|>", "<|end|>", "<|endoftext|>"].iter().enumerate() {
+                anyhow::ensure!(inner.token_to_id(marker) == Some(8183 + i as u32), "invalid KazeT marker {marker}");
+            }
+            let mut eos = vec![8186, 8187];
+            if g.get("kazet.variant")?.as_str() == Some("chat") { eos.extend([8183, 8184, 8185]); }
+            return Ok(Self { inner, eos, bos: None,
+                special: (0..vocab).map(|id| id >= 8183).collect(), spm: false,
+                bytes: Default::default(), gbytes: Default::default() });
+        }
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
         if model == "gemma4" { return Self::gemma4(g); }
         if model != "gpt2" { bail!("unsupported tokenizer model '{model}'"); }
@@ -297,6 +312,14 @@ mod tests {
         let ids = |merges| BPE::builder().vocab_and_merges(vocab.clone(), merges).build().unwrap()
             .tokenize("abcab").unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(kept), ids(good));
+    }
+
+    /// llama.cpp maps `tokenizer.ggml.pre = llama4` (Muse Glimmer 1.5) to the GPT-4o split, the same one as `inkling2`.
+    #[test]
+    fn llama4_uses_the_gpt4o_split() {
+        assert_eq!(super::pre_regexes("llama4"), Some(&[super::GPT4O_RE][..]));
+        assert_eq!(super::pre_regexes("llama4"), super::pre_regexes("inkling2"));
+        assert!(super::pre_regexes("llama5").is_none());
     }
 
     /// Ids from llama.cpp `llama-tokenize --ids` (BOS first) for the NemoChonk-Nano GGUF, `tokenizer.ggml.pre = tekken-num3`.
