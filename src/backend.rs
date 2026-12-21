@@ -153,6 +153,30 @@ pub fn rope_mrope_segments(g: &dyn Backend, x: u64, stride: usize, per: usize, s
 
 /// The weight type `Backend::upload` stores a tensor of type `ty` as: F16 as F32 (no F16 kernels; F32 holds every F16
 /// value exactly). Expert tensors are copied raw by `GpuModel::load_part`, not through `upload`.
+/// `n` F16 values of `data` as f32, converted on every core (the chunks are independent, so the result is the same as
+/// one `dequant_row` over all of `data`).
+pub(crate) fn f16_to_f32(data: &[u8], n: usize) -> Vec<f32> {
+    use rayon::prelude::*;
+    const CH: usize = 1 << 16;
+    let mut f = vec![0f32; n];
+    f.par_chunks_mut(CH).enumerate().for_each(|(i, o)| crate::quant::dequant_row(GgmlType::F16, &data[2 * i * CH..2 * (i * CH + o.len())], o));
+    f
+}
+#[cfg(test)]
+mod f16_upload_tests {
+    use super::*;
+    #[test]
+    fn parallel_f16_conversion_matches_one_pass() {
+        // Sizes around the chunk boundary, and a tail that is not a whole chunk.
+        for n in [1usize, 7, 65535, 65536, 65537, 3 * 65536 + 17] {
+            let data: Vec<u8> = (0..2 * n).map(|i| (i * 31 % 251) as u8 & if i % 2 == 1 { 0x3f } else { 0xff }).collect();
+            let mut want = vec![0f32; n];
+            crate::quant::dequant_row(GgmlType::F16, &data, &mut want);
+            let got = f16_to_f32(&data, n);
+            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "n = {n}");
+        }
+    }
+}
 pub fn upload_type(ty: GgmlType) -> GgmlType { if ty == GgmlType::F16 { GgmlType::F32 } else { ty } }
 
 pub trait PrefillRead {
@@ -191,6 +215,19 @@ pub fn check_margin(bytes: usize, free: usize, margin: usize) -> anyhow::Result<
     WARNED.call_once(|| crate::say!("VRAM: a {} MiB buffer uses part of the {} MiB --vram-margin ({} MiB free)", bytes >> 20, margin >> 20, free >> 20));
     Ok(())
 }
+
+/// Proof of a submitted host-read dependency. Only the issuing backend can mint it.
+#[derive(Clone, Debug)]
+pub struct HostSignal {
+    pub(crate) timeline: std::sync::Arc<()>,
+    pub(crate) value: std::num::NonZeroU64,
+}
+
+impl HostSignal {
+    pub fn value(&self) -> u64 { self.value.get() }
+}
+
+pub type SignalWaiter = std::sync::Arc<dyn Fn(HostSignal) -> anyhow::Result<()> + Send + Sync>;
 
 pub trait Backend: Send {
     /// "cuda", "vulkan" or "hip".
@@ -292,6 +329,22 @@ pub trait Backend: Send {
     /// Submit the ops queued so far without waiting. Long prefills call it per layer: amdgpu resets the GPU when one
     /// submission runs over its timeout (10 s).
     fn kick(&self) -> anyhow::Result<()> { Ok(()) }
+    /// Submit pending compute writes for host readback. Unsupported backends kick and return None.
+    /// On Vulkan this requires pending work outside graph, batch and side recording.
+    ///
+    /// A router such as NemoChonk can overlap independent work with readback:
+    /// ```ignore
+    /// let wait = gpu.signal_waiter().context("no host readback")?;
+    /// dispatch_router(gpu, mapped.addr())?;
+    /// let ready = gpu.kick_signal()?.context("no completion")?;
+    /// queue_independent_work(gpu)?;
+    /// wait(ready)?;
+    /// read_router_results(&mapped)?;
+    /// ```
+    fn kick_signal(&self) -> anyhow::Result<Option<HostSignal>> { self.kick()?; Ok(None) }
+    /// Wait on this backend's host-read signal from any thread. Keep the coherent mapping alive
+    /// and free of later writes through the read. A failed wait never authorizes a read.
+    fn signal_waiter(&self) -> Option<SignalWaiter> { None }
     /// Whether `beside` really overlaps its copies with its other ops (else it queues them in order).
     fn beside_overlaps(&self) -> bool { false }
     /// Whether a block that splits the queues is running (`beside`, `batch`, a backend's own copy block): work outside
@@ -325,10 +378,11 @@ pub trait Backend: Send {
     fn upload(&self, t: &Tensor) -> anyhow::Result<GpuTensor> {
         let gt = match upload_type(t.ty) {
             GgmlType::F32 if t.ty == GgmlType::F16 => {
-                let mut f = vec![0f32; t.rows * t.cols];
-                crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
+                let f = f16_to_f32(t.data, t.rows * t.cols);
                 let b = self.alloc(4 * f.len())?;
-                self.htod(&f.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), &b, 0)?;
+                // SAFETY: f32 has no padding or invalid byte patterns; hosts are little-endian (x86, aarch64).
+                debug_assert!(cfg!(target_endian = "little"));
+                self.htod(unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), 4 * f.len()) }, &b, 0)?;
                 GpuTensor::new(GgmlType::F32, t.rows, t.cols, b)
             }
             ty => {
@@ -502,11 +556,75 @@ pub trait Backend: Send {
     /// g = silu(g) * u.
     fn swiglu(&self, g: u64, u: u64, n: usize) -> anyhow::Result<()>;
     /// g = silu(min(g, lim)) * clamp(u, -lim, lim).
+    /// NemoChonk recurrent layer, one token, after the conv: `mixed` (q, then r updates of k, then r of v), the raw
+    /// `al` (h), `be` (r * h) and `gt` (h * dv) projections; updates the state `s` (h * dv rows of dk) and writes the
+    /// gated, normed read `o` (h * dv). `dmin`: clamp of the log decay.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                _h: usize, _dk: usize, _dv: usize, _r: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp not implemented", self.name())
+    }
+    /// NemoChonk recurrent layer, a chunk of `nt` tokens: the causal conv (4 taps) and SiLU of `qkv` [nt][ch] over the conv state
+    /// `st` [3][ch] into `y`, with the first `nn` groups of 128 channels l2-normalized. `st` is not touched.
+    fn nemo_conv_chunk(&self, _qkv: u64, _st: u64, _w: u64, _y: u64, _ch: usize, _nt: usize, _nn: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_chunk not implemented", self.name())
+    }
+    /// After `nemo_conv_chunk`: the conv state `st` becomes the last three rows of [state, qkv].
+    fn nemo_conv_state(&self, _qkv: u64, _st: u64, _ch: usize, _nt: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_conv_state not implemented", self.name())
+    }
+    /// `nemo_gdp` for `nt` tokens in one launch: `mixed` [nt][ch] (conv output, q and k normalized), `al` [nt][h], `be` [nt][r * h],
+    /// `gt` [nt][h * dv]; the state `s` goes through all the tokens; `o` is [nt][h * dv].
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_gdp_scan(&self, _mixed: u64, _al: u64, _be: u64, _gt: u64, _dtb: u64, _a: u64, _norm: u64, _s: u64, _o: u64,
+                     _h: usize, _dk: usize, _dv: usize, _r: usize, _nt: usize, _ch: usize, _scale: f32, _eps: f32, _dmin: Option<f32>) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_gdp_scan not implemented", self.name())
+    }
+    /// NemoChonk block input of one token: `o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm` over the three streams `x`
+    /// (`n` floats each).
+    fn nemo_read(&self, _x: u64, _w: u64, _norm: u64, _o: u64, _n: usize, _eps: f32) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_read not implemented", self.name()) }
+    /// NemoChonk block output of one token: the three streams `x` become `mix x + wr u` (`mix` 3x3 row-major).
+    fn nemo_write(&self, _x: u64, _mix: u64, _wr: u64, _u: u64, _n: usize) -> anyhow::Result<()> { anyhow::bail!("{}: nemo_write not implemented", self.name()) }
+    /// NemoChonk attention layer, one token: row `pos` of the K, V (f16-rounded) and indexer-key (layer-normed with `nw`, `nb`) caches.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_kv(&self, _k: u64, _v: u64, _ik: u64, _nw: u64, _nb: u64, _kc: u64, _vc: u64, _ic: u64, _pos: usize, _hd: usize, _id: usize, _eps: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_kv not implemented", self.name())
+    }
+    /// Nano's four 128-wide index heads. Write the best min(2048, nk-nt+t+1)
+    /// causal key positions in ascending order to ids[t][2048]. Scratch is nt*nk words.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_select(&self, _q: u64, _w: u64, _k: u64, _scratch: u64, _ids: u64, _nt: usize, _nk: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano key selection unavailable", self.name())
+    }
+    /// Nano attention using nemo_select's position lists. Q and output are
+    /// [nt][nh][256], K and V are [p0+nt][256], all f32.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attend(&self, _q: u64, _k: u64, _v: u64, _ids: u64, _out: u64, _p0: usize, _nt: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Nano sparse attention unavailable", self.name())
+    }
+    /// NemoChonk attention, one token: `nh` query heads over one K/V head, softmax over the first `n` (<= 2048) cached keys.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _n: usize, _hd: usize, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn not implemented", self.name())
+    }
+    /// NemoChonk attention, a chunk of `nt` queries from position `p0`, plain causal over the `p0 + nt` (<= 2048) cached keys.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_attn_chunk(&self, _q: u64, _kc: u64, _vc: u64, _o: u64, _p0: usize, _nt: usize, _nh: usize, _hd: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: nemo_attn_chunk not implemented", self.name())
+    }
+    /// x = relu(lim * tanh(x / lim))^2 (`lim` <= 0: no clamp).
+    fn relu_sqr(&self, _x: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: relu_sqr not implemented", self.name()) }
     fn swiglu_clamp(&self, _g: u64, _u: u64, _n: usize, _lim: f32) -> anyhow::Result<()> { anyhow::bail!("{}: swiglu_clamp not implemented", self.name()) }
     /// DeepSeek-V4.1 query (or de-roped output) rows for `mla_attn`: x rows (hd, `xs` apart) times `scale` into y rows
     /// (`ow` wide, `ys` apart), the last `n_rot` dims rotated in adjacent pairs by `cs` (cos, sin a pair; `inverse`
     /// de-ropes); dims hd..ow are zero but `sink + row % nh`, which is 1 (`sink` 0: none).
     fn ds_rope(&self, _x: u64, _xs: usize, _y: u64, _ys: usize, _rows: usize, _nh: usize, _hd: usize, _ow: usize, _n_rot: usize, _cs: u64, _inverse: bool, _scale: f32, _sink: usize) -> anyhow::Result<()> { anyhow::bail!("{}: ds_rope not implemented", self.name()) }
+    /// Batched ds_rope reads one coefficient row per token. ds_transpose swaps
+    /// the first two axes of an [outer, inner, width] array of 32-bit words.
+    fn ds_prefill_chain(&self) -> bool { false }
+    fn ds_transpose(&self, _x: u64, _y: u64, _outer: usize, _inner: usize, _width: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: ds_transpose not implemented", self.name())
+    }
     /// Beta*tanh(gate/beta) * sigmoid(gate) * lb*tanh(up/lb) as in `situ`, directly quantized as `quant_xq` into `xq`.
     fn situ_q(&self, _y: u64, _n: usize, _rows: usize, _scale: u64, _beta: f32, _lb: f32, _xq: u64) -> anyhow::Result<()> { anyhow::bail!("{}: situ_q not implemented", self.name()) }
     /// `x[i] = cap * tanh(x[i] / cap)` for `i < n`.
@@ -901,6 +1019,9 @@ pub trait Backend: Send {
     fn alloc_shared_host(&self, _n: usize) -> anyhow::Result<Option<Box<dyn SharedHost>>> { Ok(None) }
 
     fn moe_mailbox_optional(&self) -> bool { false }
+
+    /// Submit each partial-cache route and accumulate CPU misses separately from the GPU combine.
+    fn moe_explicit_handoff(&self) -> bool { false }
 
     /// Whether `lora_rows` runs here (CUDA); elsewhere the model adds the expert LoRA deltas on the host.
     fn has_lora_rows(&self) -> bool { false }

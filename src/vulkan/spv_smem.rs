@@ -313,8 +313,8 @@ mod tests {
     /// The measured values of the committed SPIR-V (also asserted by `tests/backend.rs shared_memory`).
     #[test]
     fn shared_memory_matches_the_committed_spirv() {
-        assert_eq!(shared_bytes("gemmi_dp", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);  // Q2_K: KS = 16
-        assert_eq!(shared_bytes("gemmi_dp", &[0, 21, 110, 0, 0], 0).unwrap(), 40960);  // IQ3_S: KS = 32
+        assert_eq!(shared_bytes("gemmi_dp", &[0, 10, 84, 0, 0], 0).unwrap(), 24576);  // Q2_K: KS = 16, single-buffered
+        assert_eq!(shared_bytes("gemmi_dp", &[0, 21, 110, 0, 0], 0).unwrap(), 20480);  // IQ3_S: KS = 32
         // The COOP variant reads the IQ tables from the buffer too (a shared copy made it ask for 49168, 16 over 48 KB).
         assert_eq!(shared_bytes("gemmi", &[0, 10, 84, 0, 0], 0).unwrap(), 49152);
         assert_eq!(shared_bytes("gemmi_16", &[0, 10, 84, 0, 0], 0).unwrap(), 40960);
@@ -323,11 +323,11 @@ mod tests {
 
     #[test]
     fn shared_memory_refusal_names_the_kernel_spec_and_both_sizes() {
-        let e = check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 40960).unwrap_err().to_string();
-        for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "49152", "40960", "maxComputeSharedMemorySize"] {
+        let e = check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 20480).unwrap_err().to_string();
+        for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "24576", "20480", "maxComputeSharedMemorySize"] {
             assert!(e.contains(want), "{e:?} does not contain {want:?}");
         }
-        assert_eq!(check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 49152).unwrap(), 49152);
+        assert_eq!(check_shared_memory("gemmi_dp", &[0, 10, 84, 0, 0], 0, 0, 24576).unwrap(), 24576);
     }
 
     /// Every weight kernel the preflight names has a computable Workgroup size for every GPU weight type: a shader or
@@ -342,8 +342,11 @@ mod tests {
         // Kernels a device without cooperative matrices runs (the V100): `gemm_raw` picks the _dp ones.
         let v100 = ["gemm_f_dp", "gemmi_dp", "gemv_q", "gemv_f", "moe_gemv_q", "moe_gemv_f", "dequant"];
         let mut worst_v100 = (0u32, String::new(), Vec::new());
-        for id in 0..64u32 {
+        // All ids `from_u32` knows, up to the in-memory MXFP8 (141) and the trellis types (143 to 146).
+        let mut seen = vec![];
+        for id in 0..256u32 {
             let Ok(ty) = GgmlType::from_u32(id) else { continue };
+            seen.push(ty);
             if !ty.gpu("vulkan") { continue }  // F16: uploaded as F32
             // As Vk::wspec: llama numerics 0, the ggml type id, the super-block bytes, and the table address (the
             // arrays are not sized by it).
@@ -362,6 +365,7 @@ mod tests {
                 if v100.contains(&k) && bytes > worst_v100.0 { worst_v100 = (bytes, k.to_string(), spec); }
             }
         }
+        for ty in [GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::TQ2T, GgmlType::TQK7] { assert!(seen.contains(&ty), "{} not checked", ty.name()); }
         eprintln!("largest Workgroup size: {} bytes ({}, {:?}); without cooperative matrices: {} bytes ({}, {:?})",
             worst.0, worst.1, worst.2, worst_v100.0, worst_v100.1, worst_v100.2);
         // On Volta the _dp kernels must fit 49152 exactly (gemmi_dp with Q2_K needs all of it); the COOP gemmi

@@ -1467,9 +1467,21 @@ fn moe_mailbox_round_trip() {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             unsafe { at(DONE).write_volatile(seq) };
         };
-        let ops = |step: &rusting_strata::backend::Buf| {
+        // Match the model's handoff policy. A polling combine cannot reliably see
+        // the worker's writes on non-coherent integrated Vulkan devices.
+        let explicit = gpu.moe_explicit_handoff();
+        let waiter = if explicit { gpu.signal_waiter() } else { None };
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        let ops = |step: &rusting_strata::backend::Buf, s: u32| {
             gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0)?;
-            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), mb.addr(), lay.y, step.addr(), slots.addr(), n, t)?;
+            if explicit {
+                let sig = gpu.kick_signal()?;
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(s, std::sync::atomic::Ordering::Release);
+            }
+            let combine_mb = if explicit { 0 } else { mb.addr() };
+            gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), combine_mb, lay.y, step.addr(), slots.addr(), n, t)?;
             gpu.sync()
         };
         // Rounds with new activations: stale mailbox reads would show.
@@ -1479,9 +1491,25 @@ fn moe_mailbox_round_trip() {
             gpu.put(&hs, &dh, 0).unwrap();
             gpu.put(&[0i32, seq], &step, 0).unwrap();
             std::thread::scope(|s| {
-                s.spawn(|| answer(seq as u32));
-                ops(&step).unwrap();
+                s.spawn(|| {
+                    if let Some(w) = &waiter {
+                        while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq as u32 {
+                            std::hint::spin_loop();
+                        }
+                        w(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    }
+                    answer(seq as u32);
+                });
+                ops(&step, seq as u32).unwrap();
             });
+            if explicit {
+                assert_eq!(unsafe { at(DONE).read_volatile() }, seq as u32);
+                let cpu: Vec<f32> = (0..n * t).map(|i| f32::from_bits(unsafe { at(lay.y + i).read_volatile() })).collect();
+                let y = up(gpu, &cpu);
+                gpu.add(dx.addr(), y.addr(), n * t).unwrap();
+                gpu.sync().unwrap();
+                assert!(!gpu.stalled());
+            }
             let got = down::<f32>(gpu, &dx);
             let (gi, gs, gw) = (down::<i32>(gpu, &dids), down::<i32>(gpu, &slots), down::<f32>(gpu, &wh));
             for j in 0..k * t {
@@ -1498,13 +1526,11 @@ fn moe_mailbox_round_trip() {
                 }
             }
         }
-        // A round with no miss raises only the skip flag on CUDA and HIP, which run the same kernel (Vulkan raises the
-        // request flag: no gain there, #128).
+        // A round with no miss raises only the skip flag (CUDA, HIP, and the Vulkan no-miss skip).
         gpu.put(&[5i32, 1, 2, 3], &dtable, 0).unwrap();
         gpu.put(&[0i32, 4], &step, 0).unwrap();
-        ops(&step).unwrap();
-        let want = if bk == "vulkan" { (0, 4) } else { (4, 3) };
-        assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, want);
+        ops(&step, 4).unwrap();
+        assert_eq!(unsafe { (at(SKIP).read_volatile(), at(REQ).read_volatile()) }, (4, 3));
         gpu.put(&table, &dtable, 0).unwrap();
         // #34 R2: `mb = 0` (a fully resident cache) still routes, and writes no mailbox word, even with missed
         // experts in the table: the combine must not wait for a CPU part that does not exist.
@@ -1545,6 +1571,98 @@ fn moe_mailbox_round_trip() {
             assert!(!gpu.stalled());
             assert_eq!(down::<f32>(gpu, &dx), before.iter().enumerate().map(|(i, v)| if i < n { v + v } else { *v }).collect::<Vec<_>>());
         }
+    }
+}
+
+/// Stress test for explicit Vulkan MoE mailbox handoff: 10,000 consecutive sequence-dependent
+/// round trips across 64-byte (`nonCoherentAtomSize`) cache-line boundaries.
+#[test]
+#[ignore]
+fn moe_mailbox_stress_10k() {
+    use rusting_strata::cpu_worker::{DONE, IDS, Mailbox, NTOK};
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        if !gpu.moe_explicit_handoff() { continue; }
+        let waiter = gpu.signal_waiter().expect("explicit handoff requires signal_waiter");
+        let (k, n, t) = (4, 300, 2);
+        let lay = Mailbox::new(k, n);
+        let logits = [4f32, 3.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0];
+        let ids = [0, 1, 2, 3, 3, 2, 1, 0];
+        let table = [5, -1, 2, -1];
+        let wts: Vec<f32> = logits.chunks(k).zip(ids.chunks(k)).flat_map(|(l, id)| {
+            let mut p = l.to_vec();
+            rusting_strata::ops::softmax(&mut p);
+            id.iter().map(move |&i| p[i as usize]).collect::<Vec<_>>()
+        }).collect();
+        let h: Vec<f32> = (0..n * t).map(|i| ((i % 31) as f32 - 15.0) * 0.05).collect();
+        let (dlog, dtable, dh, dye, dsh, dsg, dx) = (
+            up(gpu, &logits), up(gpu, &table), up(gpu, &h),
+            gpu.zeros::<f32>(k * t * n).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+            gpu.zeros::<f32>(2).unwrap(), gpu.zeros::<f32>(n * t).unwrap(),
+        );
+        let (dids, slots) = (gpu.zeros::<i32>(k * t).unwrap(), gpu.zeros::<i32>(k * t).unwrap());
+        let (dwts, wh) = (gpu.zeros::<f32>(k * t).unwrap(), gpu.zeros::<f32>(k * t).unwrap());
+        let (mb, host) = gpu.host_mailbox(lay.stride).unwrap();
+        let step = gpu.zeros::<i32>(2).unwrap();
+        let y_dev = gpu.zeros::<f32>(n * t).unwrap();
+        let hp = host as usize;
+        let at = move |o: usize| (hp + 4 * o) as *mut u32;
+        let mut cpu_y = vec![0f32; n * t];
+        let mut want = vec![0f32; n * t];
+        let sig_seq = std::sync::atomic::AtomicU32::new(0);
+        let sig_val = std::sync::Mutex::new(None);
+        for seq in 1u32..=10_000 {
+            let scale = ((seq % 97) + 1) as f32 * 0.01;
+            let hs: Vec<f32> = h.iter().map(|&v| v * scale).collect();
+            gpu.put(&hs, &dh, 0).unwrap();
+            gpu.put(&[0i32, seq as i32], &step, 0).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while sig_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+                        std::hint::spin_loop();
+                    }
+                    waiter(sig_val.lock().unwrap().take().unwrap()).unwrap();
+                    let rd = |o: usize| unsafe { at(o).read_volatile() };
+                    assert_eq!(rd(NTOK) as usize, t);
+                    for tk in 0..t {
+                        let dst = &mut cpu_y[tk * n..(tk + 1) * n];
+                        dst.fill(0.0);
+                        for j in tk * k..(tk + 1) * k {
+                            if (rd(IDS + 2 * k * t + j) as i32) < 0 {
+                                let wj = f32::from_bits(rd(IDS + k * t + j));
+                                for i in 0..n { dst[i] += wj * f32::from_bits(rd(lay.h + tk * n + i)); }
+                            }
+                        }
+                    }
+                });
+                gpu.moe_route(dlog.addr(), 4, k, 0.0, dtable.addr(), dids.addr(), dwts.addr(), slots.addr(), wh.addr(), dh.addr(), mb.addr(), n, lay.h, step.addr(), t, 0, false, 0, 0).unwrap();
+                let sig = gpu.kick_signal().unwrap();
+                *sig_val.lock().unwrap() = sig;
+                sig_seq.store(seq, std::sync::atomic::Ordering::Release);
+                gpu.moe_combine(dx.addr(), dye.addr(), wh.addr(), k, dsh.addr(), dsg.addr(), 0, lay.y, step.addr(), slots.addr(), n, t).unwrap();
+                gpu.sync().unwrap();
+            });
+            gpu.put(&cpu_y, &y_dev, 0).unwrap();
+            gpu.add(dx.addr(), y_dev.addr(), n * t).unwrap();
+            gpu.sync().unwrap();
+            for tk in 0..t {
+                for i in 0..n {
+                    for j in tk * k..(tk + 1) * k {
+                        if table[ids[j] as usize] < 0 { want[tk * n + i] += wts[j] * hs[tk * n + i]; }
+                    }
+                }
+            }
+            if seq % 250 == 0 || seq == 10_000 {
+                let got = down::<f32>(gpu, &dx);
+                for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!((g - w).abs() < 1e-3, "{bk} seq {seq} idx {idx}: {g} vs {w}");
+                }
+                let _ = unsafe { at(DONE).read_volatile() };
+                gpu.put(&vec![0f32; n * t], &dx, 0).unwrap();
+                want.fill(0.0);
+            }
+        }
+        eprintln!("{bk}: 10,000 mailbox round trips passed");
     }
 }
 
@@ -1616,6 +1734,8 @@ fn attn_decode_bandwidth() {
 /// | IQ3_S | 110 | `d` f16 @0 |
 /// | IQ4_XS | 136 | `d` f16 @0 |
 /// | IQ4_NL | 18 | `d` f16 @0 |
+/// | MXFP4 | 17 | E8M0 scale @0, exponents -6 to 2 |
+/// | MXFP8 | 33 | E8M0 scale @0, exponents -10 to -6 (E4M3 values up to 448) |
 ///
 /// Every produced f32 is asserted finite, so a NaN/inf scale cannot mask a kernel bug later.
 fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
@@ -1654,6 +1774,10 @@ fn random_tensor(ty: GgmlType, rows: usize, cols: usize, seed: u32) -> Vec<u8> {
                     }
                     // Four UE4M3 scales, exponents 3 to 4 (about 0.004 to 0.015).
                     GgmlType::NVFP4 => for v in &mut b[..4] { *v = 0x18 + (rnd() % 16) as u8; },
+                    // One E8M0 scale, 2^-6 to 2^2 (bias 127).
+                    GgmlType::MXFP4 => b[0] = 121 + (rnd() % 9) as u8,
+                    // One E8M0 scale, 2^-10 to 2^-6, for E4M3 values up to 448.
+                    GgmlType::MXFP8 => b[0] = 117 + (rnd() % 5) as u8,
                     _ => b[0..2].copy_from_slice(&scale(&mut rnd)),
                 }
                 b
@@ -1682,8 +1806,8 @@ fn random_tensor_scales_are_finite() {
 }
 
 /// Every supported `GgmlType`, in the order `from_u32` accepts them.
-/// Every type with GPU kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
-/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K, MXFP4) are left out.
+/// Every type with Vulkan kernels, and F16 (which the loader converts, but the kernels also read natively). The CPU-only
+/// types of #171 (Q1_0, PQ2_0, Q8_1, Q8_K) are left out.
 fn all_types() -> Vec<GgmlType> {
     (0..150).filter_map(|i| GgmlType::from_u32(i).ok()).filter(|&t| t.gpu("vulkan") || t == GgmlType::F16).collect()
 }
@@ -1692,7 +1816,8 @@ fn all_types() -> Vec<GgmlType> {
 fn gemv_partial_superblocks_and_q2_0() {
     for (bk, gpu) in common::backends_except(&[]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+        for ty in [GgmlType::Q2_0, GgmlType::TQ1_0, GgmlType::TQ2_0, GgmlType::PTQ1_0, GgmlType::TQ2T, GgmlType::TQK6, GgmlType::TQK7, GgmlType::Q8_0, GgmlType::IQ4NL, GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::MXFP8, GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::Q4_1, GgmlType::Q5_1, GgmlType::BF16, GgmlType::F8E4M3, GgmlType::F32] {
+            if !ty.gpu(bk) { continue; }  // MXFP4, MXFP8: Vulkan only
             for cols in [640, 320, 2560] {
                 if cols % ty.block_elems() != 0 { continue; }
                 let (rows, nt, ne) = (42, 3, 4);  // ne experts of `rows` rows for moe_gemv (42: a partial 4-row warp)
@@ -1861,7 +1986,7 @@ fn vulkan_type_matrix() {
     let gpu: &dyn Backend = &g;
     let not_impl = |e: &anyhow::Error| format!("{e:#}").contains("not implemented");
     let types = all_types();
-    assert_eq!(types.len(), 31, "GgmlType variants");
+    assert_eq!(types.len(), 33, "GgmlType variants");
     let (rows, ne, cols, nt) = (40, 4, 256, 3);
     let mut failures = 0;
     for ty in types {
@@ -3326,5 +3451,37 @@ fn topk_rows_matches_host() {
         assert!(gpu.topk_rows(small.addr(), 64, 1, 33).unwrap().is_none(), "{bk} k > 32 must return None");
         assert!(gpu.topk_rows(small.addr(), 1, 33, 1).unwrap().is_none(), "{bk} rows past the cap (16 CUDA, 32 Vulkan) must return None");
         assert!(gpu.topk_rows(small.addr(), 8, 1, 0).unwrap().is_none(), "{bk} k == 0 must return None");
+    }
+}
+
+/// MXFP4 block scales at the edges of E8M0 against the CPU decode, every E2M1 code in both nibbles. Exponents 2 to 255
+/// are bit-identical (254 and 255 overflow to inf for the large codes, as on the CPU). For 0 and 1 the halved scale
+/// (2^-128, 2^-127) is an f32 subnormal: a device that flushes subnormals in shader arithmetic gives 0 for those
+/// blocks, one that keeps them gives the CPU value. Nothing else is accepted.
+#[test]
+fn mxfp4_scale_exponents_match_cpu() {
+    for (bk, gpu) in common::backends() {
+        if !GgmlType::MXFP4.gpu(bk) { continue; }
+        let gpu = &*gpu;
+        for e in [0u8, 1, 2, 127, 254, 255] {
+            // Two blocks: codes 0..15 low / 15..0 high, then the reverse, so each code sits in both nibbles.
+            let mut data = vec![0u8; 17 * 8];
+            for (i, b) in data.chunks_mut(17).enumerate() {
+                b[0] = e;
+                for j in 0..16 { let (lo, hi) = if i % 2 == 0 { (j, 15 - j) } else { (15 - j, j) }; b[1 + j] = lo as u8 | (hi as u8) << 4; }
+            }
+            let wb = gpu.alloc(data.len()).unwrap();
+            gpu.htod(&data, &wb, 0).unwrap();
+            let wt = GpuTensor::new(GgmlType::MXFP4, 1, 256, wb);
+            let out = gpu.zeros::<f32>(256).unwrap();
+            gpu.dequant(&wt, 1, out.addr()).unwrap();
+            let got: Vec<f32> = down(gpu, &out);
+            let mut want = vec![0f32; 256];
+            rusting_strata::quant::dequant_row(GgmlType::MXFP4, &data, &mut want);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let ok = g.to_bits() == w.to_bits() || e < 2 && *g == 0.0 && g.is_sign_negative() == w.is_sign_negative();
+                assert!(ok, "{bk} MXFP4 e={e} value {i}: GPU {g:e} ({:#x}), CPU {w:e} ({:#x})", g.to_bits(), w.to_bits());
+            }
+        }
     }
 }

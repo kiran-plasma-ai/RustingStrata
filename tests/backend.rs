@@ -41,6 +41,25 @@ fn host_cache_gpu_reads_round_trip() {
     }
 }
 
+/// A memset of more than 4 GiB clears its last bytes too. On RADV one vkCmdFillBuffer of that size stopped at 4 GiB,
+/// so under --chunk dynamic the 16384-token prefill slab (4240 MB in the expert arena) kept old expert bytes past it,
+/// and the combine added them into the zero-expected `mo` rows from 14304 on (NaN logits). The buffer is above
+/// maxBufferSize, as the arena is; skips when under ~4.6 GB is free or the allocation is refused.
+#[test]
+fn memset_clears_past_4_gib() {
+    let _g = common::gpu_lock();
+    for (bk, g) in common::backends() {
+        let bytes = (4usize << 30) + (2 << 20);
+        if g.mem_info().is_ok_and(|(free, _)| free < bytes + (512 << 20)) { eprintln!("SKIP {bk}: too little free memory"); continue; }
+        let a = match g.zeros::<u8>(bytes) { Ok(a) => a, Err(e) => { eprintln!("SKIP {bk}: {e:#}"); continue } };
+        // A slice from byte 256, as the slab sits inside the arena: its end lies past 4 GiB from its start.
+        g.put(&[0x7fu8; 1 << 20], &a, bytes - (1 << 20)).unwrap();
+        g.memset(&rusting_strata::backend::Buf::new(a.addr() + 256, bytes - 256, a.clone())).unwrap();
+        let tail = g.get::<u8>(&a, bytes - (1 << 20), 1 << 20).unwrap();
+        assert!(tail.iter().all(|&b| b == 0), "{bk}: {} of the last 1 MiB not cleared", tail.iter().filter(|&&b| b != 0).count());
+    }
+}
+
 /// The device timer that balances `--prefill-cpu`'s CPU share reads back. Built for CUDA 13, cudarc reads it with
 /// cuEventElapsedTime_v2 (driver 570 and newer), which panicked on driver 550.
 #[test]
@@ -105,13 +124,13 @@ fn host_mailbox_is_shared_with_kernels() {
 
 /// The Workgroup shared-memory accounting of the committed SPIR-V: no model, no GPU, no pipeline.
 /// `gemmi_dp`'s table arrays are sized by the weight type `T` and the super-block bytes `SBB`; its KS (16 or 32) is
-/// the difference between the two values, the measured sizes of the committed SPIR-V.
+/// the difference between the two values, the measured sizes of the committed SPIR-V (single-buffered without COOP).
 #[test]
 fn shared_memory_matches_the_committed_spirv() {
     let q2k = [0, 10, 84, 0, 0];  // T = Q2_K (10), SBB = 84: KS = 16
     let iq3s = [0, 21, 110, 0, 0];  // T = IQ3_S (21), SBB = 110: KS = 32
-    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_dp", &q2k, 0).unwrap(), 49152, "gemmi_dp with Q2_K");
-    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_dp", &iq3s, 0).unwrap(), 40960, "gemmi_dp with IQ3_S");
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_dp", &q2k, 0).unwrap(), 24576, "gemmi_dp with Q2_K");
+    assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_dp", &iq3s, 0).unwrap(), 20480, "gemmi_dp with IQ3_S");
     // The COOP variant reads the IQ tables from the buffer too: a shared copy asked for 49168 bytes (Xid 13 on a V100).
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi", &q2k, 0).unwrap(), 49152, "gemmi with Q2_K");
     assert_eq!(rusting_strata::vulkan::spv_smem::shared_bytes("gemmi_16", &q2k, 0).unwrap(), 40960, "gemmi_16 with Q2_K");
@@ -125,12 +144,12 @@ fn shared_memory_matches_the_committed_spirv() {
 fn shared_memory_refusal_names_kernel_spec_bytes_and_limit() {
     use rusting_strata::vulkan::spv_smem::check_shared_memory;
     let spec = [0u32, 10, 84, 0, 0];
-    let e = format!("{:#}", check_shared_memory("gemmi_dp", &spec, 0, 0, 40960).unwrap_err());
-    for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "49152", "40960", "maxComputeSharedMemorySize"] {
+    let e = format!("{:#}", check_shared_memory("gemmi_dp", &spec, 0, 0, 20480).unwrap_err());
+    for want in ["gemmi_dp", "[0, 10, 84, 0, 0]", "24576", "20480", "maxComputeSharedMemorySize"] {
         assert!(e.contains(want), "{e:?} does not contain {want:?}");
     }
-    // Exactly at the limit is accepted: the V100 reports 49152 and `gemmi_dp` with Q2_K needs 49152.
-    assert_eq!(check_shared_memory("gemmi_dp", &spec, 0, 0, 49152).unwrap(), 49152);
+    // Exactly at the limit is accepted: `gemmi_dp` with Q2_K needs 24576, half of the V100's 49152.
+    assert_eq!(check_shared_memory("gemmi_dp", &spec, 0, 0, 24576).unwrap(), 24576);
 }
 
 /// The preflight over the reference model's weight types only (no weights uploaded): every pair must fit. Skips
@@ -150,7 +169,11 @@ fn preflight_of_the_reference_model() {
 fn spirv_is_fresh() {
     if std::process::Command::new("glslc").arg("--version").output().is_err() { return eprintln!("SKIP: no glslc"); }
     let tmp = std::env::temp_dir().join(format!("strata-spv-{}", std::process::id()));
-    let st = std::process::Command::new("tools/gen_spirv.sh").arg(&tmp).status().unwrap();
+    // Windows cannot launch a shell script directly. Use sh from Git for Windows or MSYS2.
+    let st = match std::process::Command::new("sh").arg("tools/gen_spirv.sh").arg(&tmp).status() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("SKIP: no sh for tools/gen_spirv.sh"),
+        result => result.expect("run sh tools/gen_spirv.sh"),
+    };
     assert!(st.success());
     let names = |d: &std::path::Path| { let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name()).collect(); v.sort(); v };
     let committed = std::path::Path::new("src/vulkan/spv");
