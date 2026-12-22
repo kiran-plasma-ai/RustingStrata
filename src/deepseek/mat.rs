@@ -2650,6 +2650,33 @@ pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
     ms.iter().flat_map(|(m, j)| matvec_rows(m, &x[j * w..(j + 1) * w].chunks_exact(m.cols).collect::<Vec<_>>())).collect()
 }
 
+/// `matvec_rows` of matrices that all read the same `x` of `nt` rows: one GPU upload and readback when every matrix
+/// is resident on one device, else per-matrix fallback. `verify` keeps decode's `gemvn` arithmetic for `nt > 4` too
+/// (speculative verification); `nt <= 4` uses `gemvn` either way, matching `matvec_rows`.
+pub fn matvec_rows_shared(ms: &[Mat], x: &[f32], nt: usize, verify: bool) -> Vec<Vec<f32>> {
+    if let Some(first) = ms.first() {
+        let entries: Vec<(Mat, usize)> = ms.iter().map(|&m| (m, 0)).collect();
+        if let Some(mut buf) = dev::get()
+            .filter(|_| ms.iter().all(|m| !m.host_only() && m.cols == first.cols))
+            .and_then(|d| d.lock().unwrap().rows_sets(&entries, x, nt, verify || nt <= 4))
+        {
+            let mut out: Vec<Vec<f32>> = (0..ms.len()).map(|_| Vec::new()).collect();
+            for i in (0..ms.len()).rev() {
+                out[i] = buf.split_off(buf.len() - nt * ms[i].rows);
+            }
+            return out;
+        }
+    }
+    let refs: Vec<&[f32]> = x.chunks_exact(ms[0].cols).collect();
+    ms.iter().map(|m| {
+        if verify && nt > 4 && !m.host_only() {
+            refs.chunks(4).flat_map(|r| matvec_rows(m, r)).collect()
+        } else {
+            matvec_rows(m, &refs)
+        }
+    }).collect()
+}
+
 /// `matvec_rows` for several matrices: job i runs its matrix on its own `n` rows of `x` (after job i-1's rows);
 /// outputs concatenated. On the GPU each run of jobs that fits the scratch buffers is one round trip.
 pub fn matvec_rows_many(jobs: &[(Mat, usize)], x: &[f32]) -> Vec<f32> {

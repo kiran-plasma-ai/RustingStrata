@@ -185,26 +185,8 @@ enum Want { None, Last, All }
 /// On a partially offloaded layer keep CPU matrices batched and split only
 /// the resident matrices into decode-sized launches during verification.
 fn project<const N: usize>(ms: [Mat; N], x: &[f32], nt: usize, verify: bool) -> [Vec<f32>; N] {
-    use crate::deepseek::mat::dev;
-    if verify && ms.iter().all(|m| !m.host_only())
-        && let Some(device) = dev::get()
-        && let Some(mut buf) = device.lock().unwrap().rows_sets(&ms.map(|m| (m, 0)), x, nt, true)
-    {
-        let mut out = std::array::from_fn(|_| Vec::new());
-        for i in (1..N).rev() {
-            out[i] = buf.split_off(buf.len() - nt * ms[i].rows);
-        }
-        out[0] = buf;
-        return out;
-    }
-    let inputs: Vec<_> = x.chunks_exact(ms[0].cols).collect();
-    ms.map(|m| {
-        if verify && nt > 4 && !m.host_only() {
-            inputs.chunks(4).flat_map(|rows| matvec_rows(&m, rows)).collect()
-        } else {
-            matvec_rows(&m, &inputs)
-        }
-    })
+    let mut parts = crate::deepseek::mat::matvec_rows_shared(&ms, x, nt, verify).into_iter();
+    std::array::from_fn(|_| parts.next().unwrap_or_default())
 }
 
 impl<'a> MuseModel<'a> {
@@ -550,6 +532,36 @@ fn greedy_accepted_prefix(draft: &[u32], logits: &mut [Vec<f32>], eos: &[u32]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_groups_match_per_matrix_rows() {
+        let cols = 64usize;
+        let rows_set = [16usize, 32, 8, 24];
+        let mats: Vec<Vec<u8>> = rows_set.iter().enumerate().map(|(k, &r)| {
+            let mut b = Vec::with_capacity(r * cols * 4);
+            for idx in 0..r * cols {
+                let v = ((idx * 31 + k * 17 + r * 7) % 101) as f32 / 101.0 - 0.5;
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        }).collect();
+        let mat_refs: Vec<Mat> = mats.iter().zip(&rows_set).map(|(b, &r)| Mat {
+            data: b, ty: crate::quant::GgmlType::F32, rows: r, cols, cpu: false, gpu: None, scale: 1.0,
+        }).collect();
+        let arr: [Mat; 4] = [mat_refs[0], mat_refs[1], mat_refs[2], mat_refs[3]];
+        for nt in [1usize, 3, 7] {
+            let x: Vec<f32> = (0..nt * cols).map(|i| ((i * 13 + 5) % 43) as f32 / 43.0).collect();
+            let refs: Vec<&[f32]> = x.chunks_exact(cols).collect();
+            for verify in [false, true] {
+                let got = project(arr, &x, nt, verify);
+                for (i, &m) in arr.iter().enumerate() {
+                    let expected = matvec_rows(&m, &refs);
+                    assert_eq!(got[i].len(), nt * rows_set[i]);
+                    assert_eq!(got[i], expected, "nt={nt} verify={verify} matrix {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn trailing_unit_dims_match_but_real_mismatches_fail() {

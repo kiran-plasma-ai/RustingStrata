@@ -2,7 +2,7 @@
 //! Uses `GroupedDynamicCausalConv` (prepare/finish), sliding-window bidirectional block attention with
 //! QK-RMSNorm + NeoX RoPE, SwiGLU FFN, and low-rank `CandidateSelector` (`top_k = 16`).
 use super::forward::MuseModel;
-use crate::deepseek::mat::{Mat, matvec_rows, vec_f32};
+use crate::deepseek::mat::{Mat, matvec_rows, matvec_rows_shared, vec_f32};
 use crate::deepseek::ops::rms_norm_w;
 use crate::gguf::Gguf;
 use crate::weights::dot;
@@ -274,12 +274,12 @@ impl<'a> MuseDFlash<'a> {
                 &mut h[t * self.n_embd..(t + 1) * self.n_embd],
             );
         }
-        let hrefs: Vec<&[f32]> = h.chunks_exact(self.n_embd).collect();
         let kv_dim = self.n_head_kv * self.head_dim;
         let hd = self.head_dim;
         for (il, dl) in self.layers.iter().enumerate() {
-            let mut ks = matvec_rows(&dl.wk, &hrefs);
-            let vs = matvec_rows(&dl.wv, &hrefs);
+            let mut kv_it = matvec_rows_shared(&[dl.wk, dl.wv], &h, nt, false).into_iter();
+            let mut ks = kv_it.next().unwrap_or_default();
+            let vs = kv_it.next().unwrap_or_default();
             let mut kn = vec![0.0f32; hd];
             for t in 0..nt {
                 let row = &mut ks[t * kv_dim..(t + 1) * kv_dim];
@@ -347,10 +347,10 @@ impl<'a> MuseDFlash<'a> {
                 (h.clone(), None)
             };
 
-            let qrefs: Vec<&[f32]> = q_in.chunks_exact(ne).collect();
-            let mut qs = matvec_rows(&dl.wq, &qrefs);
-            let mut ks_blk = matvec_rows(&dl.wk, &qrefs);
-            let vs_blk = matvec_rows(&dl.wv, &qrefs);
+            let mut qkv_it = matvec_rows_shared(&[dl.wq, dl.wk, dl.wv], &q_in, b_len, false).into_iter();
+            let mut qs = qkv_it.next().unwrap_or_default();
+            let mut ks_blk = qkv_it.next().unwrap_or_default();
+            let vs_blk = qkv_it.next().unwrap_or_default();
 
             let mut tmp = vec![0.0f32; hd];
             for t in 0..b_len {
@@ -439,9 +439,9 @@ impl<'a> MuseDFlash<'a> {
             } else {
                 (h.clone(), None)
             };
-            let mrefs: Vec<&[f32]> = m_in.chunks_exact(ne).collect();
-            let mut gy = matvec_rows(&dl.gate, &mrefs);
-            let uy = matvec_rows(&dl.up, &mrefs);
+            let mut gu_it = matvec_rows_shared(&[dl.gate, dl.up], &m_in, b_len, false).into_iter();
+            let mut gy = gu_it.next().unwrap_or_default();
+            let uy = gu_it.next().unwrap_or_default();
             for (g, u) in gy.iter_mut().zip(&uy) { *g = silu(*g) * *u; }
             let nf = dl.gate.rows;
             let grefs: Vec<&[f32]> = gy.chunks_exact(nf).collect();
