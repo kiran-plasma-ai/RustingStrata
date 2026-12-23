@@ -1060,6 +1060,9 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// First GPU's backend handle: for model forward passes that record their own dispatches while holding the `Dev` lock.
+        pub(crate) fn backend0(&self) -> &dyn Backend { self.parts[0].be.as_ref() }
+        pub(crate) fn backend_count(&self) -> usize { self.parts.len() }
         /// Free the least recently used expert slots of GPU `d` until `bytes` are freed or none is left, for state
         /// that is allocated after the cache filled. The budget falls by the same amount, so the cache does not take
         /// the room back. Returns the bytes freed.

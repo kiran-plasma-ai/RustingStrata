@@ -176,7 +176,11 @@ pub struct MuseModel<'a> {
     pub toks: Vec<u32>,
     capture_layers: Vec<usize>,
     pending_feats: Vec<Vec<f32>>,
+    gpu_kv: Option<gpu_kv::MuseGpu>,
 }
+
+#[path = "gpu_kv.rs"]
+pub(crate) mod gpu_kv;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
@@ -214,7 +218,7 @@ impl<'a> MuseModel<'a> {
             });
         }
         let n = cfg.n_layer;
-        Ok(Self {
+        let mut model = Self {
             tok_embd: Mat::load_host(g, "token_embd.weight")?,
             out_norm: vec_f32(g, "output_norm.weight")?,
             out_w: Mat::load(g, "output.weight")?,
@@ -225,8 +229,11 @@ impl<'a> MuseModel<'a> {
             toks: Vec::new(),
             capture_layers: Vec::new(),
             pending_feats: Vec::new(),
+            gpu_kv: None,
             cfg,
-        })
+        };
+        model.gpu_kv = gpu_kv::open_for_model(&model);
+        Ok(model)
     }
 
     pub fn set_capture_layers(&mut self, layers: Vec<usize>) {
@@ -329,6 +336,18 @@ impl<'a> MuseModel<'a> {
         let p0 = self.toks.len();
         for (id, _) in seq { self.toks.push(*id); }
         let capture = !self.capture_layers.is_empty();
+        if self.gpu_kv.is_some() {
+            let all_logits = want == Want::All;
+            let want_last = want == Want::Last;
+            let mut gpu = self.gpu_kv.take().unwrap();
+            let out = crate::deepseek::mat::dev::get().and_then(|d| {
+                let guard = d.lock().unwrap();
+                let be = guard.backend0();
+                gpu.forward(be, &guard, self, seq, p0, want_last, all_logits)
+            });
+            self.gpu_kv = Some(gpu);
+            if let Some((logits, captured)) = out { if !captured.is_empty() { self.pending_feats.extend(captured); } return logits; }
+        }
         if capture { self.pending_feats.reserve(nt); }
         let mut chunk_feats: Vec<Vec<f32>> = if capture {
             (0..nt).map(|_| Vec::with_capacity(self.capture_layers.len() * n)).collect()
@@ -423,6 +442,7 @@ impl<'a> MuseModel<'a> {
     }
 
     fn trim_cache(&mut self) {
+        if self.gpu_kv.is_some() { return; }
         // Sliding-window layers only ever read the last `window` rows: trim in slack chunks so a
         // long context does not keep their whole K/V history (the global layers still need it).
         let cfg = &self.cfg;
@@ -497,6 +517,7 @@ impl<'a> MuseModel<'a> {
             if !self.capture_layers.is_empty() { self.pending_feats.truncate(pf0 + next_idx + 1); }
             let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
             for il in 0..self.cfg.n_layer {
+                if self.gpu_kv.is_some() { break; }
                 let base = self.cache_base[il];
                 if keep_len <= base {
                     self.k_cache[il].clear();
@@ -607,6 +628,7 @@ mod tests {
             cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
             k_cache: vec![vec![1.0; rows * 8]], v_cache: vec![vec![2.0; rows * 8]],
             cache_base: vec![0], toks: vec![0; rows], capture_layers: vec![0], pending_feats: vec![],
+            gpu_kv: None,
         };
         let (accepted, _) = m.verify_greedy(0, &[1; 15], &[]);
         assert!(accepted.is_empty());
