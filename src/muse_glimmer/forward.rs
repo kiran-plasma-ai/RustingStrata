@@ -328,11 +328,7 @@ impl<'a> MuseModel<'a> {
     fn forward_seq(&mut self, seq: &[(u32, Option<&[f32]>)], want: Want) -> Vec<Vec<f32>> {
         let nt = seq.len();
         if nt == 0 { return Vec::new(); }
-        let cfg = &self.cfg;
-        let n = cfg.n_embd;
         let verify = want == Want::All;
-        let eps = cfg.eps;
-        let post_eps = cfg.post_eps;
         let p0 = self.toks.len();
         for (id, _) in seq { self.toks.push(*id); }
         let capture = !self.capture_layers.is_empty();
@@ -347,7 +343,24 @@ impl<'a> MuseModel<'a> {
             });
             self.gpu_kv = Some(gpu);
             if let Some((logits, captured)) = out { if !captured.is_empty() { self.pending_feats.extend(captured); } return logits; }
+            // GPU KV did not run: CPU K/V never saw earlier tokens, so running CPU attention on an
+            // empty cache would read out of bounds. Replay prior tokens on CPU once to populate it.
+            eprintln!("[muse] GPU KV forward unavailable at p0={p0} (nt={nt}); rebuilding CPU KV cache");
+            self.gpu_kv = None;
+            if p0 > 0 {
+                let pf_len = self.pending_feats.len();
+                let hist_ids: Vec<u32> = self.toks[..p0].to_vec();
+                self.toks.truncate(p0);
+                let hv: Vec<(u32, Option<&[f32]>)> = hist_ids.iter().map(|&t| (t, None)).collect();
+                let c: usize = std::env::var("STRATA_MUSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+                for chunk in hv.chunks(c) { self.forward_seq(chunk, Want::None); }
+                self.pending_feats.truncate(pf_len);
+            }
         }
+        let cfg = &self.cfg;
+        let n = cfg.n_embd;
+        let eps = cfg.eps;
+        let post_eps = cfg.post_eps;
         if capture { self.pending_feats.reserve(nt); }
         let mut chunk_feats: Vec<Vec<f32>> = if capture {
             (0..nt).map(|_| Vec::with_capacity(self.capture_layers.len() * n)).collect()

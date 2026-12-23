@@ -60,10 +60,10 @@ impl MuseGpu {
             att: be.alloc(4 * max_nt * qw).ok()?, ao: be.alloc(4 * max_nt * n).ok()?, tmp: be.alloc(4 * max_nt * n).ok()?,
             fnrm: be.alloc(4 * max_nt * n).ok()?, fg: be.alloc(4 * max_nt * ffn).ok()?, fu: be.alloc(4 * max_nt * ffn).ok()?,
             fd: be.alloc(4 * max_nt * n).ok()?, h: be.alloc(4 * max_nt * n).ok()?,
-            logits: be.alloc(4 * max_nt * cfg.n_vocab).ok()?,
-            part: be.alloc(4 * max_nt * cfg.n_head * ATT_SPLITS * (hd + 2)).ok()?,
+            logits: be.alloc(4 * max_nt.min(64) * cfg.n_vocab).ok()?,
+            part: be.alloc(4 * max_nt.min(TMAX) * cfg.n_head * ATT_SPLITS * (hd + 2)).ok()?,
             step: be.alloc(4 * 2 * max_nt).ok()?, xq: be.alloc(2 * max_nt * n * 2).ok()?,
-            out_norm_w, cap: None, attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
+            out_norm_w, cap: Some((4 * 64 * 8 * n, be.alloc(4 * 64 * 8 * n).ok()?)), attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
         })
     }
 
@@ -76,8 +76,24 @@ impl MuseGpu {
 
     pub fn forward(&mut self, be: &dyn Backend, d: &Dev, m: &MuseModel, seq: &[(u32, Option<&[f32]>)], p0: usize, want_last: bool, all_logits: bool) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let cfg = &m.cfg;
+        if seq.is_empty() || p0 + seq.len() > self.max_ctx || (all_logits && seq.len() > 64) { return None; }
+        if seq.len() > self.max_nt {
+            // Split oversized batches so each fits GPU activation buffers; only the last chunk computes logits.
+            let mut all_log = Vec::new();
+            let mut all_cap = Vec::new();
+            let len = seq.len();
+            let mut off = 0usize;
+            while off < len {
+                let end = (off + self.max_nt).min(len);
+                let last_chunk = end == len;
+                let (lg, cp) = self.forward(be, d, m, &seq[off..end], p0 + off, want_last && last_chunk, all_logits && last_chunk)?;
+                if all_logits { all_log.extend(lg); } else if last_chunk { all_log = lg; }
+                all_cap.extend(cp);
+                off = end;
+            }
+            return Some((all_log, all_cap));
+        }
         let nt = seq.len();
-        if nt == 0 || nt > self.max_nt || p0 + nt > self.max_ctx { return None; }
         let (n, nh, nkv, hd) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
         let (qw, kvw) = (nh * hd, nkv * hd);
         let eps = cfg.eps;
@@ -86,7 +102,13 @@ impl MuseGpu {
         let cap_layers: Vec<usize> = (0..cfg.n_layer).filter(|il| m.capture_layers.contains(il)).collect();
         if !cap_layers.is_empty() {
             let need = 4 * nt * cap_layers.len() * n;
-            if self.cap.as_ref().map(|(sz, _)| *sz < need).unwrap_or(true) { self.cap = Some((need, be.alloc(need).ok()?)); }
+            let cur = self.cap.as_ref().map(|(sz, _)| *sz).unwrap_or(0);
+            if cur < need {
+                match be.alloc(need) {
+                    Ok(b) => self.cap = Some((need, b)),
+                    Err(e) => { eprintln!("[muse-gpu-kv] cap alloc failed: {e:#}"); return None; }
+                }
+            }
         }
 
         // Host-side embeddings (small: nt * n floats) and position array uploaded into the open command buffer.
@@ -98,49 +120,51 @@ impl MuseGpu {
         }
         let mut steps = vec![0i32; 2 * nt];
         for t in 0..nt { steps[2 * t] = (p0 + t) as i32; }
-        be.put(&x0, &self.x, 0).ok()?;
-        be.put(&steps, &self.step, 0).ok()?;
+        macro_rules! gt {
+            ($e:expr) => { match $e { Ok(v) => v, Err(e) => { eprintln!("[muse-gpu-kv] op failed at gpu_kv.rs:{}: {e:#}", line!()); return None; } } };
+        }
+        gt!(be.put(&x0, &self.x, 0));
+        gt!(be.put(&steps, &self.step, 0));
 
         let mut cap_slot = 0usize;
         for il in 0..cfg.n_layer {
             let l = &m.layers[il];
-            be.rms_norm(self.x.addr(), n, self.attn_norm[il].addr(), self.nrm.addr(), n, n, nt, eps).ok()?;
-            if nt <= TMAX { be.quant_xq(self.nrm.addr(), n, n, nt, self.xq.addr()).ok()?; }
-            Self::gemv_xq(be, d.tensor(l.wq.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.q.addr(), nt, n, qw).ok()?;
-            Self::gemv_xq(be, d.tensor(l.wk.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.k.addr(), nt, n, kvw).ok()?;
-            Self::gemv_xq(be, d.tensor(l.wv.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.v.addr(), nt, n, kvw).ok()?;
-            Self::gemv_xq(be, d.tensor(l.wgate.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.gate.addr(), nt, n, qw).ok()?;
-            be.rms_norm(self.q.addr(), hd, self.q_norm[il].addr(), self.qn.addr(), hd, hd, nh * nt, eps).ok()?;
-            be.rms_norm(self.k.addr(), hd, self.k_norm[il].addr(), self.kn.addr(), hd, hd, nkv * nt, eps).ok()?;
+            gt!(be.rms_norm(self.x.addr(), n, self.attn_norm[il].addr(), self.nrm.addr(), n, n, nt, eps));
+            if nt <= TMAX { gt!(be.quant_xq(self.nrm.addr(), n, n, nt, self.xq.addr())); }
+            gt!(Self::gemv_xq(be, d.tensor(l.wq.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.q.addr(), nt, n, qw));
+            gt!(Self::gemv_xq(be, d.tensor(l.wk.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.k.addr(), nt, n, kvw));
+            gt!(Self::gemv_xq(be, d.tensor(l.wv.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.v.addr(), nt, n, kvw));
+            gt!(Self::gemv_xq(be, d.tensor(l.wgate.gpu.unwrap()), self.nrm.addr(), self.xq.addr(), self.gate.addr(), nt, n, qw));
+            gt!(be.rms_norm(self.q.addr(), hd, self.q_norm[il].addr(), self.qn.addr(), hd, hd, nh * nt, eps));
+            gt!(be.rms_norm(self.k.addr(), hd, self.k_norm[il].addr(), self.kn.addr(), hd, hd, nkv * nt, eps));
             if cfg.rope[il] {
-                be.rope_adjacent(self.qn.addr(), self.step.addr(), nt * nh, nh, hd, base).ok()?;
-                be.rope_adjacent(self.kn.addr(), self.step.addr(), nt * nkv, nkv, hd, base).ok()?;
+                gt!(be.rope_adjacent(self.qn.addr(), self.step.addr(), nt * nh, nh, hd, base));
+                gt!(be.rope_adjacent(self.kn.addr(), self.step.addr(), nt * nkv, nkv, hd, base));
             }
-            be.kv_store(self.kn.addr(), self.v.addr(), self.kc[il].addr(), self.vc[il].addr(), kvw, nt, self.step.addr(), hd).ok()?;
+            gt!(be.kv_store(self.kn.addr(), self.v.addr(), self.kc[il].addr(), self.vc[il].addr(), kvw, nt, self.step.addr(), hd));
             let win = if cfg.swa[il] { cfg.window } else { 0 };
             if nt >= 16 {
-                // Batched prefill / wide verify: attention kernel over linear GPU KV.
-                be.attn_prefill_m(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.step.addr(),
-                    nt, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 0, 0, win).ok()?;
+                gt!(be.attn_prefill_m(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.step.addr(),
+                    nt, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 0, 0, win));
             } else {
-                be.attn_decode_gq(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.part.addr(),
-                    self.step.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), att_gqa_min(), nt, 0, win).ok()?;
+                gt!(be.attn_decode_gq(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.part.addr(),
+                    self.step.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), att_gqa_min(), nt, 0, win));
             }
-            be.sigmoid_mul(self.att.addr(), self.gate.addr(), nt * qw).ok()?;
-            Self::gemv(be, d.tensor(l.wo.gpu.unwrap()), self.att.addr(), self.ao.addr(), nt, qw, n).ok()?;
-            be.rms_norm(self.ao.addr(), n, self.post_attn_norm[il].addr(), self.tmp.addr(), n, n, nt, post_eps).ok()?;
-            be.add(self.x.addr(), self.tmp.addr(), nt * n).ok()?;
-            be.rms_norm(self.x.addr(), n, self.ffn_norm[il].addr(), self.fnrm.addr(), n, n, nt, eps).ok()?;
-            if nt <= TMAX { be.quant_xq(self.fnrm.addr(), n, n, nt, self.xq.addr()).ok()?; }
-            Self::gemv_xq(be, d.tensor(l.ffn_gate.gpu.unwrap()), self.fnrm.addr(), self.xq.addr(), self.fg.addr(), nt, n, cfg.n_ff).ok()?;
-            Self::gemv_xq(be, d.tensor(l.ffn_up.gpu.unwrap()), self.fnrm.addr(), self.xq.addr(), self.fu.addr(), nt, n, cfg.n_ff).ok()?;
-            be.swiglu(self.fg.addr(), self.fu.addr(), nt * cfg.n_ff).ok()?;
-            Self::gemv(be, d.tensor(l.ffn_down.gpu.unwrap()), self.fg.addr(), self.fd.addr(), nt, cfg.n_ff, n).ok()?;
-            be.rms_norm(self.fd.addr(), n, self.post_ffw_norm[il].addr(), self.tmp.addr(), n, n, nt, post_eps).ok()?;
-            be.add(self.x.addr(), self.tmp.addr(), nt * n).ok()?;
+            gt!(be.sigmoid_mul(self.att.addr(), self.gate.addr(), nt * qw));
+            gt!(Self::gemv(be, d.tensor(l.wo.gpu.unwrap()), self.att.addr(), self.ao.addr(), nt, qw, n));
+            gt!(be.rms_norm(self.ao.addr(), n, self.post_attn_norm[il].addr(), self.tmp.addr(), n, n, nt, post_eps));
+            gt!(be.add(self.x.addr(), self.tmp.addr(), nt * n));
+            gt!(be.rms_norm(self.x.addr(), n, self.ffn_norm[il].addr(), self.fnrm.addr(), n, n, nt, eps));
+            if nt <= TMAX { gt!(be.quant_xq(self.fnrm.addr(), n, n, nt, self.xq.addr())); }
+            gt!(Self::gemv_xq(be, d.tensor(l.ffn_gate.gpu.unwrap()), self.fnrm.addr(), self.xq.addr(), self.fg.addr(), nt, n, cfg.n_ff));
+            gt!(Self::gemv_xq(be, d.tensor(l.ffn_up.gpu.unwrap()), self.fnrm.addr(), self.xq.addr(), self.fu.addr(), nt, n, cfg.n_ff));
+            gt!(be.swiglu(self.fg.addr(), self.fu.addr(), nt * cfg.n_ff));
+            gt!(Self::gemv(be, d.tensor(l.ffn_down.gpu.unwrap()), self.fg.addr(), self.fd.addr(), nt, cfg.n_ff, n));
+            gt!(be.rms_norm(self.fd.addr(), n, self.post_ffw_norm[il].addr(), self.tmp.addr(), n, n, nt, post_eps));
+            gt!(be.add(self.x.addr(), self.tmp.addr(), nt * n));
             if m.capture_layers.contains(&il) {
                 if let Some((_, cb)) = &self.cap {
-                    be.dtod(&self.x, 0, cb, cap_slot * 4 * n * nt, 4 * n * nt).ok()?;
+                    gt!(be.dtod(&self.x, 0, cb, cap_slot * 4 * n * nt, 4 * n * nt));
                 }
                 cap_slot += 1;
             }
@@ -148,7 +172,7 @@ impl MuseGpu {
         let mut captured: Vec<Vec<f32>> = Vec::new();
         if cap_slot > 0 {
             if let Some((_, cb)) = &self.cap {
-                let flat = be.get(cb, 0, cap_slot * nt * n).ok()?;
+                let flat = gt!(be.get(cb, 0, cap_slot * nt * n));
                 captured = vec![Vec::with_capacity(cap_slot * n); nt];
                 for s_i in 0..cap_slot {
                     for t in 0..nt { captured[t].extend_from_slice(&flat[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
@@ -157,20 +181,18 @@ impl MuseGpu {
         }
 
         if all_logits {
-            // Return hidden states rows via out_w on GPU, or CPU fallback on the one readback of hidden states:
-            // DFlash verify needs logits for all nt tokens.
-            be.rms_norm(self.x.addr(), n, self.out_norm_w.addr(), self.h.addr(), n, n, nt, eps).ok()?;
-            Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), nt, n, cfg.n_vocab).ok()?;
-            let raw = be.get(&self.logits, 0, nt * cfg.n_vocab).ok()?;
+            gt!(be.rms_norm(self.x.addr(), n, self.out_norm_w.addr(), self.h.addr(), n, n, nt, eps));
+            gt!(Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), nt, n, cfg.n_vocab));
+            let raw = gt!(be.get(&self.logits, 0, nt * cfg.n_vocab));
             Some((softcap_rows(raw, nt, cfg.n_vocab, cfg.logit_scale, cfg.softcap), captured))
         } else if want_last {
             let off = self.x.addr() + 4 * ((nt - 1) * n) as u64;
-            be.rms_norm(off, n, self.out_norm_w.addr(), self.h.addr(), n, n, 1, eps).ok()?;
-            Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), 1, n, cfg.n_vocab).ok()?;
-            let raw = be.get(&self.logits, 0, cfg.n_vocab).ok()?;
+            gt!(be.rms_norm(off, n, self.out_norm_w.addr(), self.h.addr(), n, n, 1, eps));
+            gt!(Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), 1, n, cfg.n_vocab));
+            let raw = gt!(be.get(&self.logits, 0, cfg.n_vocab));
             Some((softcap_rows(raw, 1, cfg.n_vocab, cfg.logit_scale, cfg.softcap), captured))
         } else {
-            be.sync().ok()?;
+            gt!(be.sync());
             Some((Vec::new(), captured))
         }
     }
@@ -186,8 +208,8 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let d = crate::deepseek::mat::dev::get()?;
     let guard = d.lock().unwrap();
     if guard.backend_count() != 1 || guard.backend0().name() != "vulkan" { return None; }
-    let max_ctx = m.cfg.n_ctx.min(16384).max(4096);
-    let max_nt = 512usize;
+    let max_ctx = m.cfg.n_ctx.min(8192).max(4096);
+    let max_nt = 256usize;
     let gpu = MuseGpu::new(guard.backend0(), m, max_ctx, max_nt)?;
     drop(guard);
     Some(gpu)
