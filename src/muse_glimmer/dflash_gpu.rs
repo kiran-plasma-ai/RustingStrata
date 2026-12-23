@@ -33,7 +33,7 @@ impl DFlashGpu {
         let kvw = nkv * hd;
         let n_ff = dflash.layers.first()?.gate.rows;
         let rank = dflash.selector.as_ref().map(|s| s.rank).unwrap_or(0);
-        let max_ctx = 8192usize;
+        let max_ctx = 2048usize;
         let max_b = 64usize;
         let ok_mat = |m: &crate::deepseek::mat::Mat| !m.host_only() && m.gpu.is_some();
         if !ok_mat(&dflash.fc) { return None; }
@@ -91,7 +91,7 @@ impl DFlashGpu {
         for f in feats { if f.len() != dflash.fc.cols { return false; } flat.extend_from_slice(f); }
         macro_rules! gt { ($e:expr) => { match $e { Ok(v) => v, Err(_) => return false } } }
         gt!(be.put(&flat, &self.feats_buf, 0));
-        let steps = vec![self.ctx_len as i32; 2];
+        let steps: Vec<i32> = (0..nt).flat_map(|t| [(self.ctx_len + t) as i32, 0i32]).collect();
         gt!(be.put(&steps, &self.step, 0));
         gt!(Self::gemv_gt(be, d.tensor(dflash.fc.gpu.unwrap()), self.feats_buf.addr(), self.fc_out.addr(), nt));
         gt!(be.rms_norm(self.fc_out.addr(), n, self.enc_norm.addr(), self.x.addr(), n, n, nt, dflash.eps));

@@ -194,7 +194,7 @@ pub(crate) mod dev {
     /// Keep `bytes` free on every device beyond the weight budget and the margin, for the buffers allocated after the
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
-    pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
+    pub fn set_reserve(bytes: usize) { let mut r = RESERVE.lock().unwrap(); *r = (*r).max(bytes); }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -2926,6 +2926,8 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         crate::gigachat4::ARCH => (0, 0, 0),
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
+        // Muse GPU K/V and activation buffers (drafter reserve added at the load sites via dev_set_reserve).
+        crate::muse_glimmer::ARCH => (700 * MIB, 0, 0),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

@@ -6,6 +6,7 @@ use super::{MuseModel, rms_norm};
 use crate::backend::{ATT_SPLITS, Backend, Buf, att_gqa_min};
 use crate::cpu_worker::TMAX;
 use crate::deepseek::mat::dev::Dev;
+use rayon::prelude::*;
 
 pub(crate) struct MuseGpu {
     max_ctx: usize,
@@ -63,7 +64,7 @@ impl MuseGpu {
             logits: be.alloc(4 * max_nt.min(64) * cfg.n_vocab).ok()?,
             part: be.alloc(4 * max_nt.min(TMAX) * cfg.n_head * ATT_SPLITS * (hd + 2)).ok()?,
             step: be.alloc(4 * 2 * max_nt).ok()?, xq: be.alloc(2 * max_nt * n * 2).ok()?,
-            out_norm_w, cap: Some((4 * 64 * 8 * n, be.alloc(4 * 64 * 8 * n).ok()?)), attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
+            out_norm_w, cap: { let sz = 4 * max_nt * 8 * n; Some((sz, be.alloc(sz).ok()?)) }, attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
         })
     }
 
@@ -169,37 +170,58 @@ impl MuseGpu {
                 cap_slot += 1;
             }
         }
-        let mut captured: Vec<Vec<f32>> = Vec::new();
-        if cap_slot > 0 {
+        // Queue lm_head before any readback so both outputs go over PCIe in one command-buffer submit + fence.
+        let log_rows = if all_logits { nt } else if want_last { 1 } else { 0 };
+        if log_rows > 0 {
+            let src = if all_logits { self.x.addr() } else { self.x.addr() + 4 * ((nt - 1) * n) as u64 };
+            gt!(be.rms_norm(src, n, self.out_norm_w.addr(), self.h.addr(), n, n, log_rows, eps));
+            gt!(Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), log_rows, n, cfg.n_vocab));
+        }
+        // Pack captured layer features right after logits inside one host-visible staging area by copying them into
+        // the tail of the logits buffer (allocated with max_nt vocab rows, plenty of headroom).
+        let cap_bytes = cap_slot * nt * n * 4;
+        let cap_off_floats = log_rows * cfg.n_vocab;
+        let logits_buf_bytes = 4 * self.max_nt.min(64) * cfg.n_vocab;
+        let use_tail = log_rows * cfg.n_vocab * 4 + cap_bytes <= logits_buf_bytes;
+        if cap_slot > 0 && use_tail {
             if let Some((_, cb)) = &self.cap {
-                let flat = gt!(be.get(cb, 0, cap_slot * nt * n));
-                captured = vec![Vec::with_capacity(cap_slot * n); nt];
-                for s_i in 0..cap_slot {
-                    for t in 0..nt { captured[t].extend_from_slice(&flat[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
-                }
+                gt!(be.dtod(cb, 0, &self.logits, 4 * cap_off_floats, cap_bytes));
             }
         }
 
-        if all_logits {
-            gt!(be.rms_norm(self.x.addr(), n, self.out_norm_w.addr(), self.h.addr(), n, n, nt, eps));
-            gt!(Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), nt, n, cfg.n_vocab));
-            let raw = gt!(be.get(&self.logits, 0, nt * cfg.n_vocab));
-            Some((softcap_rows(raw, nt, cfg.n_vocab, cfg.logit_scale, cfg.softcap), captured))
-        } else if want_last {
-            let off = self.x.addr() + 4 * ((nt - 1) * n) as u64;
-            gt!(be.rms_norm(off, n, self.out_norm_w.addr(), self.h.addr(), n, n, 1, eps));
-            gt!(Self::gemv(be, d.tensor(m.out_w.gpu.unwrap()), self.h.addr(), self.logits.addr(), 1, n, cfg.n_vocab));
-            let raw = gt!(be.get(&self.logits, 0, cfg.n_vocab));
-            Some((softcap_rows(raw, 1, cfg.n_vocab, cfg.logit_scale, cfg.softcap), captured))
+        let mut logits_out = Vec::new();
+        let mut captured: Vec<Vec<f32>> = Vec::new();
+        if cap_slot > 0 && use_tail {
+            let flat = gt!(be.get(&self.logits, 0, cap_off_floats + cap_slot * nt * n));
+            let tail = &flat[cap_off_floats..];
+            captured = vec![Vec::with_capacity(cap_slot * n); nt];
+            for s_i in 0..cap_slot {
+                for t in 0..nt { captured[t].extend_from_slice(&tail[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
+            }
+            if log_rows > 0 { logits_out = softcap_rows(flat[..cap_off_floats].to_vec(), log_rows, cfg.n_vocab, cfg.logit_scale, cfg.softcap); }
         } else {
-            gt!(be.sync());
-            Some((Vec::new(), captured))
+            if log_rows > 0 {
+                let raw = gt!(be.get(&self.logits, 0, log_rows * cfg.n_vocab));
+                logits_out = softcap_rows(raw, log_rows, cfg.n_vocab, cfg.logit_scale, cfg.softcap);
+            } else {
+                gt!(be.sync());
+            }
+            if cap_slot > 0 {
+                if let Some((_, cb)) = &self.cap {
+                    let flat = gt!(be.get(cb, 0, cap_slot * nt * n));
+                    captured = vec![Vec::with_capacity(cap_slot * n); nt];
+                    for s_i in 0..cap_slot {
+                        for t in 0..nt { captured[t].extend_from_slice(&flat[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
+                    }
+                }
+            }
         }
+        Some((logits_out, captured))
     }
 }
 
 fn softcap_rows(raw: Vec<f32>, rows: usize, nv: usize, scale: f32, cap: f32) -> Vec<Vec<f32>> {
-    raw.chunks(nv).take(rows).map(|row| row.iter().map(|&x| if cap > 0.0 { cap * ((x * scale / cap).tanh()) } else { x * scale }).collect()).collect()
+    raw.par_chunks(nv).take(rows).map(|row| row.iter().map(|&x| if cap > 0.0 { cap * ((x * scale / cap).tanh()) } else { x * scale }).collect()).collect()
 }
 
 /// Construct GPU state for a model when running on the single-GPU Vulkan `deepseek::mat` backend.
@@ -209,7 +231,7 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let guard = d.lock().unwrap();
     if guard.backend_count() != 1 || guard.backend0().name() != "vulkan" { return None; }
     let max_ctx = m.cfg.n_ctx.min(8192).max(4096);
-    let max_nt = 256usize;
+    let max_nt = 128usize;
     let gpu = MuseGpu::new(guard.backend0(), m, max_ctx, max_nt)?;
     drop(guard);
     Some(gpu)

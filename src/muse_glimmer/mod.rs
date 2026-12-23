@@ -623,6 +623,19 @@ fn show(s: &str) -> bool {
 // generate / chat / serve
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Leaves room beyond the target weight budget for GPU K/V, activation buffers and a DFlash drafter's weights.
+/// Must run before `MuseModel::new` uploads the target weights (`deepseek::mat` caps its budget by `margin + reserve`).
+fn reserve_vram_for_load(draft_model: Option<&Path>) {
+    const MIB: usize = 1 << 20;
+    let mut reserve = 700 * MIB; // MuseGpu KV (~420 MiB at 8K ctx) + activations, logits and capture buffers
+    if let Some(dp) = draft_model {
+        if let Ok(md) = std::fs::metadata(dp) {
+            reserve += md.len() as usize + 256 * MIB; // drafter dense weights uploaded to VRAM + drafter scratch
+        }
+    }
+    crate::deepseek::mat::dev_set_reserve(reserve);
+}
+
 pub fn generate(
     g: &Gguf,
     prompt: &str,
@@ -632,6 +645,7 @@ pub fn generate(
 ) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
+    reserve_vram_for_load(draft_model);
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
@@ -660,6 +674,7 @@ pub fn chat(
 ) -> Result<()> {
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
+    reserve_vram_for_load(draft_model);
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
@@ -724,6 +739,7 @@ pub fn serve<'a>(
 ) -> Result<crate::serve::Own<'a>> {
     use serde_json::json;
     gpu_defaults();
+    reserve_vram_for_load(draft_model.as_deref());
     let mut m = forward::MuseModel::new(g)?;
     let mut df = draft_model.as_deref().map(dflash::MuseDFlash::open).transpose()?;
     if let Some(d) = &df { m.set_capture_layers(d.target_layers.clone()); }
