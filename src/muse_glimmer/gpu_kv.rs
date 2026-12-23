@@ -1,6 +1,8 @@
 //! Persistent GPU K/V cache and single-submit layer forward for Muse Glimmer (Vulkan `deepseek::mat` backend).
-//! Activations, K/V and norm weights stay on GPU 0; a forward pass records its dispatches into one command buffer and
-//! reads back logits once (one fence) instead of once per projection group.
+//! Sliding-window (SWA) layers keep only `[window + max_nt]` rows on GPU and compact down to the active window
+//! (`swa_base`) via non-overlapping scratch copies, so long contexts never exceed SWA cache capacity. Global layers
+//! store linear positions `0..global_cap`. Activations, K/V and norm weights stay on GPU 0; a forward pass records
+//! its dispatches into one command buffer and reads back logits once (one fence).
 
 use super::{MuseModel, rms_norm};
 use crate::backend::{ATT_SPLITS, Backend, Buf, att_gqa_min};
@@ -9,12 +11,18 @@ use crate::deepseek::mat::dev::Dev;
 use rayon::prelude::*;
 
 pub(crate) struct MuseGpu {
-    max_ctx: usize,
+    /// Absolute token position stored at local row 0 of the SWA layer caches.
+    swa_base: usize,
+    swa_cap: usize,
+    global_cap: usize,
+    kv_row_k: Vec<usize>,
+    kv_row_v: Vec<usize>,
     max_nt: usize,
     kc: Vec<Buf>,
     vc: Vec<Buf>,
     x: Buf, nrm: Buf, q: Buf, qn: Buf, k: Buf, kn: Buf, v: Buf, gate: Buf, att: Buf, ao: Buf, tmp: Buf,
-    fnrm: Buf, fg: Buf, fu: Buf, fd: Buf, h: Buf, logits: Buf, part: Buf, step: Buf, xq: Buf,
+    fnrm: Buf, fg: Buf, fu: Buf, fd: Buf, h: Buf, logits: Buf, part: Buf, step: Buf, step_swa: Buf, xq: Buf,
+    scratch_k: Buf, scratch_v: Buf,
     out_norm_w: Buf,
     cap: Option<(usize, Buf)>,
     attn_norm: Vec<Buf>, q_norm: Vec<Buf>, k_norm: Vec<Buf>, post_attn_norm: Vec<Buf>,
@@ -22,17 +30,30 @@ pub(crate) struct MuseGpu {
 }
 
 impl MuseGpu {
-    pub fn new(be: &dyn Backend, m: &MuseModel, max_ctx: usize, max_nt: usize) -> Option<Self> {
+    pub fn new(be: &dyn Backend, m: &MuseModel, global_cap: usize, max_nt: usize) -> Option<Self> {
         let cfg = &m.cfg;
         let (n, qw, kvw, ffn) = (cfg.n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_ff);
         let hd = cfg.head_dim;
-        let kv_w_row = be.kv_words(kvw, hd).max(1);
-        let kv_v_row = be.kv_words_v(kvw, hd).max(1);
+        let swa_cap = cfg.window.max(1) + max_nt;
+        let mut kv_row_k = Vec::with_capacity(cfg.n_layer);
+        let mut kv_row_v = Vec::with_capacity(cfg.n_layer);
         let mut kc = Vec::with_capacity(cfg.n_layer);
         let mut vc = Vec::with_capacity(cfg.n_layer);
-        for _ in 0..cfg.n_layer {
-            kc.push(be.alloc(max_ctx * kv_w_row * 2).ok()?);
-            vc.push(be.alloc(max_ctx * kv_v_row * 2).ok()?);
+        for il in 0..cfg.n_layer {
+            let kv_w_row = be.kv_words(kvw, hd).max(1);
+            let kv_v_row = be.kv_words_v(kvw, hd).max(1);
+            let rows = if cfg.swa[il] { swa_cap } else { global_cap };
+            // Global layers (13 of 52) keep K/V in host-mapped memory so VRAM stays free for compute workspaces;
+            // SWA layers (39 of 52, ring-compacted to the 2K window) stay in device VRAM.
+            let (kbuf, vbuf) = if cfg.swa[il] {
+                (be.alloc(rows * kv_w_row * 2).ok()?, be.alloc(rows * kv_v_row * 2).ok()?)
+            } else {
+                (be.alloc_host(rows * kv_w_row * 2).ok()?, be.alloc_host(rows * kv_v_row * 2).ok()?)
+            };
+            kc.push(kbuf);
+            vc.push(vbuf);
+            kv_row_k.push(kv_w_row * 2);
+            kv_row_v.push(kv_v_row * 2);
         }
         let put_w = |w: &[f32]| -> Option<Buf> {
             let b = be.alloc(4 * w.len()).ok()?;
@@ -52,8 +73,12 @@ impl MuseGpu {
         }
         let out_norm_w = put_w(&m.out_norm)?;
         be.sync().ok()?;
+        let k0 = kv_row_k[0];
+        let v0 = kv_row_v[0];
+        let win_rows = cfg.window.max(1);
         Some(Self {
-            max_ctx, max_nt, kc, vc,
+            swa_base: 0, swa_cap, global_cap, kv_row_k, kv_row_v, max_nt,
+            kc, vc,
             x: be.alloc(4 * max_nt * n).ok()?, nrm: be.alloc(4 * max_nt * n).ok()?,
             q: be.alloc(4 * max_nt * qw).ok()?, qn: be.alloc(4 * max_nt * qw).ok()?,
             k: be.alloc(4 * max_nt * kvw).ok()?, kn: be.alloc(4 * max_nt * kvw).ok()?,
@@ -63,8 +88,9 @@ impl MuseGpu {
             fd: be.alloc(4 * max_nt * n).ok()?, h: be.alloc(4 * max_nt * n).ok()?,
             logits: be.alloc(4 * TMAX * cfg.n_vocab).ok()?,
             part: be.alloc(4 * max_nt.min(TMAX) * cfg.n_head * ATT_SPLITS * (hd + 2)).ok()?,
-            step: be.alloc(4 * 2 * max_nt).ok()?, xq: be.alloc(2 * max_nt * n * 2).ok()?,
-            out_norm_w, cap: { let sz = 4 * max_nt * 8 * n; Some((sz, be.alloc(sz).ok()?)) }, attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
+            step: be.alloc(4 * 2 * max_nt).ok()?, step_swa: be.alloc(4 * 2 * max_nt).ok()?, xq: be.alloc(2 * max_nt * n * 2).ok()?,
+            scratch_k: be.alloc(win_rows * k0).ok()?, scratch_v: be.alloc(win_rows * v0).ok()?,
+            out_norm_w, cap: { let sz = 4 * max_nt * 16 * n; Some((sz, be.alloc(sz).ok()?)) }, attn_norm, q_norm, k_norm, post_attn_norm, ffn_norm, post_ffw_norm,
         })
     }
 
@@ -77,12 +103,13 @@ impl MuseGpu {
 
     pub fn forward(&mut self, be: &dyn Backend, d: &Dev, m: &MuseModel, seq: &[(u32, Option<&[f32]>)], p0: usize, want_last: bool, all_logits: bool) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
         let cfg = &m.cfg;
-        if seq.is_empty() || p0 + seq.len() > self.max_ctx || (all_logits && seq.len() > TMAX) { return None; }
-        if seq.len() > self.max_nt {
-            // Split oversized batches so each fits GPU activation buffers; only the last chunk computes logits.
+        // Logits staging holds TMAX rows; wide all-logits requests are never issued by DFlash verify (blocks < TMAX).
+        if seq.is_empty() || p0 + seq.len() > self.global_cap || (all_logits && seq.len() > TMAX) { return None; }
+        let nt = seq.len();
+        if nt > self.max_nt {
             let mut all_log = Vec::new();
             let mut all_cap = Vec::new();
-            let len = seq.len();
+            let len = nt;
             let mut off = 0usize;
             while off < len {
                 let end = (off + self.max_nt).min(len);
@@ -94,33 +121,51 @@ impl MuseGpu {
             }
             return Some((all_log, all_cap));
         }
-        let nt = seq.len();
+
+        // Reconcile SWA window base with incoming absolute position (fresh reset, rewind, or window slide).
+        if p0 == 0 || p0 < self.swa_base { self.swa_base = 0; }
+        let mut loc0 = p0 - self.swa_base;
+        if loc0 + nt > self.swa_cap {
+            let new_base = p0.saturating_sub(cfg.window);
+            let drop_rows = new_base.saturating_sub(self.swa_base).min(loc0);
+            let keep_rows = loc0 - drop_rows;
+            for il in 0..cfg.n_layer {
+                if !cfg.swa[il] { continue; }
+                if keep_rows > 0 {
+                    let (rk, rv) = (self.kv_row_k[il], self.kv_row_v[il]);
+                    be.dtod(&self.kc[il], drop_rows * rk, &self.scratch_k, 0, keep_rows * rk).ok()?;
+                    be.dtod(&self.scratch_k, 0, &self.kc[il], 0, keep_rows * rk).ok()?;
+                    be.dtod(&self.vc[il], drop_rows * rv, &self.scratch_v, 0, keep_rows * rv).ok()?;
+                    be.dtod(&self.scratch_v, 0, &self.vc[il], 0, keep_rows * rv).ok()?;
+                }
+            }
+            self.swa_base = new_base;
+            loc0 = p0 - self.swa_base;
+        }
+
         let (n, nh, nkv, hd) = (cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.head_dim);
         let (qw, kvw) = (nh * hd, nkv * hd);
         let eps = cfg.eps;
         let post_eps = cfg.post_eps;
         let base = cfg.rope_base;
         let cap_layers: Vec<usize> = (0..cfg.n_layer).filter(|il| m.capture_layers.contains(il)).collect();
-        if !cap_layers.is_empty() {
-            let need = 4 * nt * cap_layers.len() * n;
-            let cur = self.cap.as_ref().map(|(sz, _)| *sz).unwrap_or(0);
-            if cur < need {
-                match be.alloc(need) {
-                    Ok(b) => self.cap = Some((need, b)),
-                    Err(e) => { eprintln!("[muse-gpu-kv] cap alloc failed: {e:#}"); return None; }
-                }
-            }
-        }
+        let have_cap = !cap_layers.is_empty() && self.cap.as_ref().map(|(sz, _)| 4 * nt * cap_layers.len() * n <= *sz).unwrap_or(false);
+        if !cap_layers.is_empty() && !have_cap { return None; }
+        let cap_count = if have_cap { cap_layers.len() } else { 0 };
 
-        // Host-side embeddings (small: nt * n floats) and position array uploaded into the open command buffer.
         let mut x0 = vec![0f32; nt * n];
         let mut raw = vec![0f32; n];
         for (t, (id, emb)) in seq.iter().enumerate() {
             if let Some(e) = emb { raw.copy_from_slice(e); } else { m.embed_tok(*id, &mut raw); }
+            // Raw token embeddings must pass through the target's embedding RMS norm before layer 0.
             rms_norm(&raw, eps, &mut x0[t * n..(t + 1) * n]);
         }
         let mut steps = vec![0i32; 2 * nt];
-        for t in 0..nt { steps[2 * t] = (p0 + t) as i32; }
+        let mut steps_swa = vec![0i32; 2 * nt];
+        for t in 0..nt {
+            steps[2 * t] = (p0 + t) as i32;
+            steps_swa[2 * t] = (loc0 + t) as i32;
+        }
         macro_rules! gt {
             ($e:expr) => { match $e { Ok(v) => v, Err(e) => { eprintln!("[muse-gpu-kv] op failed at gpu_kv.rs:{}: {e:#}", line!()); return None; } } };
         }
@@ -129,30 +174,35 @@ impl MuseGpu {
         }
         gt!(be.put(&x0, &self.x, 0));
         gt!(be.put(&steps, &self.step, 0));
+        gt!(be.put(&steps_swa, &self.step_swa, 0));
 
         let mut cap_slot = 0usize;
         for il in 0..cfg.n_layer {
             let l = &m.layers[il];
+            let swa = cfg.swa[il];
+            let st_buf = if swa { self.step_swa.addr() } else { self.step.addr() };
             gt!(be.rms_norm(self.x.addr(), n, self.attn_norm[il].addr(), self.nrm.addr(), n, n, nt, eps));
             if nt <= TMAX { gt!(be.quant_xq(self.nrm.addr(), n, n, nt, self.xq.addr())); }
-            gt!(Self::gemv_xq(be, gt_gpu!(l.wq), self.nrm.addr(), self.xq.addr(), self.q.addr(), nt, n, qw));
-            gt!(Self::gemv_xq(be, gt_gpu!(l.wk), self.nrm.addr(), self.xq.addr(), self.k.addr(), nt, n, kvw));
-            gt!(Self::gemv_xq(be, gt_gpu!(l.wv), self.nrm.addr(), self.xq.addr(), self.v.addr(), nt, n, kvw));
-            gt!(Self::gemv_xq(be, gt_gpu!(l.wgate), self.nrm.addr(), self.xq.addr(), self.gate.addr(), nt, n, qw));
+            Self::gemv_xq(be, gt_gpu!(l.wq), self.nrm.addr(), self.xq.addr(), self.q.addr(), nt, n, qw).ok()?;
+            Self::gemv_xq(be, gt_gpu!(l.wk), self.nrm.addr(), self.xq.addr(), self.k.addr(), nt, n, kvw).ok()?;
+            Self::gemv_xq(be, gt_gpu!(l.wv), self.nrm.addr(), self.xq.addr(), self.v.addr(), nt, n, kvw).ok()?;
+            Self::gemv_xq(be, gt_gpu!(l.wgate), self.nrm.addr(), self.xq.addr(), self.gate.addr(), nt, n, qw).ok()?;
             gt!(be.rms_norm(self.q.addr(), hd, self.q_norm[il].addr(), self.qn.addr(), hd, hd, nh * nt, eps));
             gt!(be.rms_norm(self.k.addr(), hd, self.k_norm[il].addr(), self.kn.addr(), hd, hd, nkv * nt, eps));
             if cfg.rope[il] {
+                // RoPE phase must use absolute token positions (self.step), never compacted local row indices.
                 gt!(be.rope_adjacent(self.qn.addr(), self.step.addr(), nt * nh, nh, hd, base));
                 gt!(be.rope_adjacent(self.kn.addr(), self.step.addr(), nt * nkv, nkv, hd, base));
             }
-            gt!(be.kv_store(self.kn.addr(), self.v.addr(), self.kc[il].addr(), self.vc[il].addr(), kvw, nt, self.step.addr(), hd));
-            let win = if cfg.swa[il] { cfg.window } else { 0 };
+            gt!(be.kv_store(self.kn.addr(), self.v.addr(), self.kc[il].addr(), self.vc[il].addr(), kvw, nt, st_buf, hd));
+            let win = if swa { cfg.window } else { 0 };
             if nt >= 16 {
-                gt!(be.attn_prefill_m(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.step.addr(),
+                // Batched prefill / wide verify: attention kernel over GPU KV rows up to local start + row.
+                gt!(be.attn_prefill_m(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), st_buf,
                     nt, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), 0, 0, 0, win));
             } else {
                 gt!(be.attn_decode_gq(self.qn.addr(), self.kc[il].addr(), self.vc[il].addr(), 0, self.att.addr(), self.part.addr(),
-                    self.step.addr(), nh, nkv, hd, 1.0 / (hd as f32).sqrt(), att_gqa_min(), nt, 0, win));
+                    st_buf, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), att_gqa_min(), nt, 0, win));
             }
             gt!(be.sigmoid_mul(self.att.addr(), self.gate.addr(), nt * qw));
             gt!(Self::gemv(be, gt_gpu!(l.wo), self.att.addr(), self.ao.addr(), nt, qw, n));
@@ -168,25 +218,24 @@ impl MuseGpu {
             gt!(be.add(self.x.addr(), self.tmp.addr(), nt * n));
             if m.capture_layers.contains(&il) {
                 if let Some((_, cb)) = &self.cap {
-                    gt!(be.dtod(&self.x, 0, cb, cap_slot * 4 * n * nt, 4 * n * nt));
+                    if cap_slot < cap_count { gt!(be.dtod(&self.x, 0, cb, cap_slot * 4 * n * nt, 4 * n * nt)); }
                 }
                 cap_slot += 1;
             }
         }
-        // Queue lm_head before any readback so both outputs go over PCIe in one command-buffer submit + fence.
+
+        // Queue lm_head before any readback so outputs travel in one command-buffer submit + fence.
         let log_rows = if all_logits { nt } else if want_last { 1 } else { 0 };
         if log_rows > 0 {
             let src = if all_logits { self.x.addr() } else { self.x.addr() + 4 * ((nt - 1) * n) as u64 };
             gt!(be.rms_norm(src, n, self.out_norm_w.addr(), self.h.addr(), n, n, log_rows, eps));
             gt!(Self::gemv(be, gt_gpu!(m.out_w), self.h.addr(), self.logits.addr(), log_rows, n, cfg.n_vocab));
         }
-        // Pack captured layer features right after logits inside one host-visible staging area by copying them into
-        // the tail of the logits buffer (allocated with max_nt vocab rows, plenty of headroom).
-        let cap_bytes = cap_slot * nt * n * 4;
+        let cap_bytes = if have_cap { cap_count * nt * n * 4 } else { 0 };
         let cap_off_floats = log_rows * cfg.n_vocab;
         let logits_buf_bytes = 4 * TMAX * cfg.n_vocab;
-        let use_tail = log_rows * cfg.n_vocab * 4 + cap_bytes <= logits_buf_bytes;
-        if cap_slot > 0 && use_tail {
+        let use_tail = cap_count > 0 && log_rows * cfg.n_vocab * 4 + cap_bytes <= logits_buf_bytes;
+        if use_tail {
             if let Some((_, cb)) = &self.cap {
                 gt!(be.dtod(cb, 0, &self.logits, 4 * cap_off_floats, cap_bytes));
             }
@@ -194,11 +243,11 @@ impl MuseGpu {
 
         let mut logits_out = Vec::new();
         let mut captured: Vec<Vec<f32>> = Vec::new();
-        if cap_slot > 0 && use_tail {
-            let flat = gt!(be.get(&self.logits, 0, cap_off_floats + cap_slot * nt * n));
+        if use_tail {
+            let flat = gt!(be.get(&self.logits, 0, cap_off_floats + cap_count * nt * n));
             let tail = &flat[cap_off_floats..];
-            captured = vec![Vec::with_capacity(cap_slot * n); nt];
-            for s_i in 0..cap_slot {
+            captured = vec![Vec::with_capacity(cap_count * n); nt];
+            for s_i in 0..cap_count {
                 for t in 0..nt { captured[t].extend_from_slice(&tail[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
             }
             if log_rows > 0 { logits_out = softcap_rows(flat[..cap_off_floats].to_vec(), log_rows, cfg.n_vocab, cfg.logit_scale, cfg.softcap); }
@@ -209,11 +258,11 @@ impl MuseGpu {
             } else {
                 gt!(be.sync());
             }
-            if cap_slot > 0 {
+            if cap_count > 0 {
                 if let Some((_, cb)) = &self.cap {
-                    let flat = gt!(be.get(cb, 0, cap_slot * nt * n));
-                    captured = vec![Vec::with_capacity(cap_slot * n); nt];
-                    for s_i in 0..cap_slot {
+                    let flat = gt!(be.get(cb, 0, cap_count * nt * n));
+                    captured = vec![Vec::with_capacity(cap_count * n); nt];
+                    for s_i in 0..cap_count {
                         for t in 0..nt { captured[t].extend_from_slice(&flat[(s_i * nt + t) * n..(s_i * nt + t + 1) * n]); }
                     }
                 }
@@ -233,9 +282,10 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let d = crate::deepseek::mat::dev::get()?;
     let guard = d.lock().unwrap();
     if guard.backend_count() != 1 || guard.backend0().name() != "vulkan" { return None; }
-    let max_ctx = m.cfg.n_ctx.clamp(2048, 8192);
+    let global_cap = std::env::var("STRATA_MUSE_GPU_MAX_CTX").ok().and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| m.cfg.n_ctx.min(32768).max(4096)).max(2048);
     let max_nt = 512usize;
-    let gpu = MuseGpu::new(guard.backend0(), m, max_ctx, max_nt)?;
+    let gpu = MuseGpu::new(guard.backend0(), m, global_cap, max_nt)?;
     drop(guard);
     Some(gpu)
 }

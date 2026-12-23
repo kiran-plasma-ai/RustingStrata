@@ -2927,7 +2927,7 @@ pub fn reserve_for(arch: &str, ctx: usize, chunk: usize) -> usize {
         // 104 MiB at chunk 256, 174 MiB at chunk 1024; the same at 2k and 8k tokens.
         crate::raon::ARCH => (100 * MIB, 116 * KIB, 0),
         // Muse GPU K/V and activation buffers (drafter reserve added at the load sites via dev_set_reserve).
-        crate::muse_glimmer::ARCH => (700 * MIB, 0, 0),
+        crate::muse_glimmer::ARCH => (900 * MIB, 0, 0),
         // Inkling 2 keeps its own reserve in `inkling2::forward` (the pool floor); this one stays 0.
         _ => (0, 0, 0),
     };

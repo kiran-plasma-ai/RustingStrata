@@ -628,7 +628,7 @@ fn show(s: &str) -> bool {
 /// Must run before `MuseModel::new` uploads the target weights (`deepseek::mat` caps its budget by `margin + reserve`).
 fn reserve_vram_for_load(draft_model: Option<&Path>) {
     const MIB: usize = 1 << 20;
-    let mut reserve = 780 * MIB; // MuseGpu (~600 MiB at 8K KV) + DFlashGpu (~180 MiB) + capture/activation buffers
+    let mut reserve = 900 * MIB; // MuseGpu (~540 MiB at 32K global KV) + DFlashGpu + activation/capture buffers
     if let Some(dp) = draft_model {
         if let Ok(md) = std::fs::metadata(dp) {
             reserve += md.len() as usize + 280 * MIB; // drafter dense weights uploaded to VRAM + drafter workspaces

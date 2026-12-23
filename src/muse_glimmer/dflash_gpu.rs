@@ -119,6 +119,8 @@ impl DFlashGpu {
     /// can fall back via `replay_cpu`.
     pub fn commit_ctx(&mut self, be: &dyn Backend, d: &Dev, dflash: &MuseDFlash, feats: &[Vec<f32>]) -> bool {
         if feats.is_empty() { return true; }
+        // Guard against out-of-bounds K/V writes once context exceeds drafter GPU cache capacity.
+        if self.ctx_len + feats.len() > self.max_ctx { return false; }
         if self.commit_ctx_gpu(be, d, dflash, feats).is_err() { return false; }
         self.ctx_len += feats.len();
         self.history_f16.extend(feats.iter().flat_map(|f| f.iter().map(|&x| f16::from_f32(x))));
