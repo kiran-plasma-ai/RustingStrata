@@ -544,13 +544,18 @@ fn decode_tokens(
     let eos = tok.eos_ids();
     let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
-    let fixed = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
+    let fixed_env = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
+    let gpu_drafter_default = std::env::var_os("STRATA_MUSE_NO_GPU_DRAFTER").is_none();
+    // GPU drafter step overhead is small and plain single-token decode on a dense model is bandwidth-bound,
+    // so a fixed 3-row block beats adaptive pause backoff unless adaptive is explicitly requested.
+    let adaptive = fixed_env.is_none() && (std::env::var_os("STRATA_DFLASH_ADAPTIVE").is_some() || !gpu_drafter_default);
+    let fixed = if adaptive { None } else { Some(fixed_env.unwrap_or(3)) };
     let max_block = df.as_ref().map_or(2, |d| {
         let b = d.block_size.max(2);
         std::env::var("STRATA_DFLASH_MAX_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|m| *m >= 2).map_or(b, |m| b.min(m))
     });
     let dflash_prof = std::env::var_os("STRATA_MUSE_DFLASH_PROF").is_some();
-    let mut block = fixed.unwrap_or(4).clamp(2, max_block);
+    let mut block = fixed.unwrap_or(3).clamp(2, max_block);
     let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
     if !has_drafter { m.take_pending_feats(); }
@@ -577,6 +582,7 @@ fn decode_tokens(
             let feats = m.take_pending_feats();
             let tc = std::time::Instant::now();
             dflash.commit_ctx(&feats);
+            let tm = std::time::Instant::now();
             let k_eff = rem.min(block - 1);
             let draft = dflash.draft_block(next, m, k_eff);
             let td = std::time::Instant::now();
@@ -584,9 +590,9 @@ fn decode_tokens(
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
                 if dflash_prof {
                     let tv = std::time::Instant::now();
-                    eprintln!("[dflash-prof] commit_draft={:.1}ms verify={:.1}ms total={:.1}ms block={} accepted={}/{}",
-                        td.duration_since(tc).as_secs_f64() * 1e3, tv.duration_since(td).as_secs_f64() * 1e3,
-                        tv.duration_since(tc).as_secs_f64() * 1e3, draft.len(), accepted.len(), draft.len());
+                    eprintln!("[dflash-prof] commit={:.1}ms draft={:.1}ms verify={:.1}ms total={:.1}ms block={} accepted={}/{}",
+                        tm.duration_since(tc).as_secs_f64() * 1e3, td.duration_since(tm).as_secs_f64() * 1e3,
+                        tv.duration_since(td).as_secs_f64() * 1e3, tv.duration_since(tc).as_secs_f64() * 1e3, draft.len(), accepted.len(), draft.len());
                 }
                 if fixed.is_none() && draft.len() == block - 1 {
                     (block, pause) = next_block(block, accepted.len(), max_block);

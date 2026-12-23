@@ -854,6 +854,10 @@ pub trait Backend: Send {
     }
     /// Grouped dynamic causal convolution for DFlash2 (`part = 0` prepare, `part = 1` finish).
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()>;
+    /// DFlash noise-block attention: context f16 K/V (`kc`/`vc`, rows of `kvw` from position 0) plus block K/V (`ks`/`vs`, f32).
+    fn attn_dflash_block(&self, _q: u64, _kc: u64, _vc: u64, _ks: u64, _vs: u64, _out: u64, _b_len: usize, _nh: usize, _nkv: usize, _hd: usize, _start: usize, _kvw: usize, _win: usize, _ws: u64, _stride_ws: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("attn_dflash_block not implemented")
+    }
     /// `qg` 0: no output gate.
     fn attn_prefill(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32) -> anyhow::Result<()> {
         self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, 0, 0, 0, 0)

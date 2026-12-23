@@ -23,6 +23,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("add", include_bytes!("spv/add.spv")),
     ("sigmoid_mul", include_bytes!("spv/sigmoid_mul.spv")),
     ("rope_adjacent", include_bytes!("spv/rope_adjacent.spv")),
+    ("attn_dflash_block", include_bytes!("spv/attn_dflash_block.spv")),
     ("argmax_rows", include_bytes!("spv/argmax_rows.spv")),
     ("attn_decode", include_bytes!("spv/attn_decode.spv")),
     ("attn_decode_llama", include_bytes!("spv/attn_decode_llama.spv")),
@@ -2235,6 +2236,9 @@ impl Backend for Vk {
     }
     fn dflash2_conv(&self, x: u64, dyn_w: u64, base: u64, out: u64, h: usize, gs: usize, k: usize, t: usize, part: usize) -> anyhow::Result<()> {
         self.run("dflash2_conv", &[], [h.div_ceil(256), t, 1], &[&x, &dyn_w, &base, &out, &(h as u32), &(gs as u32), &(k as u32), &(t as u32), &(part as u32)])
+    }
+    fn attn_dflash_block(&self, q: u64, kc: u64, vc: u64, ks: u64, vs: u64, out: u64, b_len: usize, nh: usize, nkv: usize, hd: usize, start: usize, kvw: usize, win: usize, ws: u64, stride_ws: usize, scale: f32) -> anyhow::Result<()> {
+        self.run("attn_dflash_block", &[], [b_len * nh, 1, 1], &[&q, &ks, &vs, &out, &ws, &kc, &vc, &(b_len as u32), &(nh as u32), &(nkv as u32), &(hd as u32), &(start as u32), &(kvw as u32), &(win as u32), &(stride_ws as u32), &scale])
     }
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", 256 => "attn_prefill_256",
