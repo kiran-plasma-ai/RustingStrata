@@ -349,13 +349,22 @@ impl<'a> MuseModel<'a> {
             eprintln!("[muse] GPU KV forward unavailable at p0={p0} (nt={nt}); rebuilding CPU KV cache");
             self.gpu_kv = None;
             if p0 > 0 {
+                // Reset CPU KV AND self.toks together so trim_cache's self.toks.len() invariant holds.
+                let all_toks: Vec<u32> = self.toks.clone();
                 let pf_len = self.pending_feats.len();
-                let hist_ids: Vec<u32> = self.toks[..p0].to_vec();
-                self.toks.truncate(p0);
-                let hv: Vec<(u32, Option<&[f32]>)> = hist_ids.iter().map(|&t| (t, None)).collect();
+                for k in &mut self.k_cache { k.clear(); }
+                for v in &mut self.v_cache { v.clear(); }
+                self.cache_base.fill(0);
+                self.pending_feats.clear();
+                self.toks.clear();
                 let c: usize = std::env::var("STRATA_MUSE_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
-                for chunk in hv.chunks(c) { self.forward_seq(chunk, Want::None); }
+                for chunk in all_toks[..p0].chunks(c) {
+                    let hv: Vec<(u32, Option<&[f32]>)> = chunk.iter().map(|&t| (t, None)).collect();
+                    self.forward_seq(&hv, Want::None);
+                }
                 self.pending_feats.truncate(pf_len);
+                // forward_seq above extended self.toks by p0; extend by the new seq's ids so toks and k_cache agree.
+                for (id, _) in seq { self.toks.push(*id); }
             }
         }
         let cfg = &self.cfg;

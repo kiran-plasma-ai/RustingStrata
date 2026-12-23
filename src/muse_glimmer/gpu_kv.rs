@@ -233,8 +233,8 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let d = crate::deepseek::mat::dev::get()?;
     let guard = d.lock().unwrap();
     if guard.backend_count() != 1 || guard.backend0().name() != "vulkan" { return None; }
-    let max_ctx = m.cfg.n_ctx.clamp(2048, 4096);
-    let max_nt = 128usize;
+    let max_ctx = m.cfg.n_ctx.clamp(2048, 8192);
+    let max_nt = 512usize;
     let gpu = MuseGpu::new(guard.backend0(), m, max_ctx, max_nt)?;
     drop(guard);
     Some(gpu)
