@@ -544,11 +544,12 @@ fn decode_tokens(
     let eos = tok.eos_ids();
     let spec_on = lim.is_none() && std::env::var("STRATA_MUSE_SPEC").ok().as_deref() != Some("0");
     if lim.is_some() { df = None; }
+    if let Some(d) = df.as_deref_mut() { d.try_gpu_init(m); }
     let fixed_env = std::env::var("STRATA_DFLASH_BLOCK").ok().and_then(|v| v.parse::<usize>().ok());
-    let gpu_drafter_default = std::env::var_os("STRATA_MUSE_NO_GPU_DRAFTER").is_none();
+    let gpu_drafter = df.as_ref().is_some_and(|d| d.gpu_active());
     // GPU drafter step overhead is small and plain single-token decode on a dense model is bandwidth-bound,
     // so a fixed 3-row block beats adaptive pause backoff unless adaptive is explicitly requested.
-    let adaptive = fixed_env.is_none() && (std::env::var_os("STRATA_DFLASH_ADAPTIVE").is_some() || !gpu_drafter_default);
+    let adaptive = fixed_env.is_none() && (std::env::var_os("STRATA_DFLASH_ADAPTIVE").is_some() || !gpu_drafter);
     let fixed = if adaptive { None } else { Some(fixed_env.unwrap_or(3)) };
     let max_block = df.as_ref().map_or(2, |d| {
         let b = d.block_size.max(2);
@@ -627,10 +628,10 @@ fn show(s: &str) -> bool {
 /// Must run before `MuseModel::new` uploads the target weights (`deepseek::mat` caps its budget by `margin + reserve`).
 fn reserve_vram_for_load(draft_model: Option<&Path>) {
     const MIB: usize = 1 << 20;
-    let mut reserve = 700 * MIB; // MuseGpu KV (~420 MiB at 8K ctx) + activations, logits and capture buffers
+    let mut reserve = 450 * MIB; // MuseGpu (~280 MiB at 4K KV) + DFlashGpu (~180 MiB) + capture/activation buffers
     if let Some(dp) = draft_model {
         if let Ok(md) = std::fs::metadata(dp) {
-            reserve += md.len() as usize + 256 * MIB; // drafter dense weights uploaded to VRAM + drafter scratch
+            reserve += md.len() as usize + 280 * MIB; // drafter dense weights uploaded to VRAM + drafter workspaces
         }
     }
     crate::deepseek::mat::dev_set_reserve(reserve);

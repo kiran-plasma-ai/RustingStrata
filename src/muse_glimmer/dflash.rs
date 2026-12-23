@@ -266,35 +266,42 @@ impl<'a> MuseDFlash<'a> {
         self.ctx_len = 0;
     }
 
-    fn try_gpu_init(&mut self, target: &MuseModel) {
+    pub(crate) fn try_gpu_init(&mut self, target: &MuseModel) {
         if self.gpu_tried { return; }
         self.gpu_tried = true;
-        if std::env::var_os("STRATA_MUSE_NO_GPU_DRAFTER").is_some() { return; }
+        if std::env::var("STRATA_MUSE_NO_GPU_DRAFTER").ok().as_deref() == Some("1") { return; }
         if let Some(d) = crate::deepseek::mat::dev::get() {
-            let guard = d.lock().unwrap();
-            if let Some(g) = gpu::DFlashGpu::new(guard.backend0(), self, target.cfg.n_vocab) { self.gpu = Some(g); }
+            if let Ok(guard) = d.lock() {
+                if let Some(g) = gpu::DFlashGpu::new(guard.backend0(), self, target) { self.gpu = Some(g); }
+            }
             if self.gpu.is_some() { eprintln!("[muse] GPU drafter active"); } else { eprintln!("[muse] GPU drafter unavailable (VRAM/backend)"); }
         }
     }
 
+    pub(crate) fn gpu_active(&self) -> bool { self.gpu.is_some() }
+
+    fn rebuild_cpu(&mut self, feats: &[Vec<f32>]) {
+        self.reset_cpu_only();
+        self.commit_ctx_cpu(feats);
+    }
+
     /// Project newly accepted target hidden features into each drafter layer's K/V context cache.
     pub fn commit_ctx(&mut self, feats: &[Vec<f32>]) {
-        let mut gpu = self.gpu.take();
-        if let Some(g) = gpu.as_mut() {
+        if let Some(mut g) = self.gpu.take() {
             if let Some(d) = crate::deepseek::mat::dev::get() {
-                let guard = d.lock().unwrap();
-                let be = guard.backend0();
-                if g.commit_ctx(be, &guard, self, feats) { self.gpu = gpu; return; }
+                if let Ok(guard) = d.lock() {
+                    if g.commit_ctx(guard.backend0(), &guard, self, feats) { self.gpu = Some(g); return; }
+                }
             }
-            // GPU commit failed: rebuild CPU drafter K/V from recorded history and continue on CPU.
-            if let Some(g) = gpu { g.replay_cpu(self); }
-            self.commit_ctx_cpu(feats);
+            // GPU commit returned false without changing CPU or logical GPU state: replay prior history
+            // plus this chunk onto CPU once and continue on CPU (`self.gpu` stays None).
+            g.replay_cpu(self, feats);
             return;
         }
         self.commit_ctx_cpu(feats);
     }
 
-    pub(crate) fn commit_ctx_cpu(&mut self, feats: &[Vec<f32>]) {
+    fn commit_ctx_cpu(&mut self, feats: &[Vec<f32>]) {
         const CHUNK: usize = 256;
         for chunk in feats.chunks(CHUNK) { self.commit_ctx_chunk(chunk); }
     }
@@ -361,7 +368,7 @@ impl<'a> MuseDFlash<'a> {
                 g.draft_block(guard.backend0(), &guard, target, self, anchor, k_eff)
             } else { None };
             if let Some(out) = out { self.gpu = gpu; return out; }
-            if let Some(g) = gpu { g.replay_cpu(self); }
+            if let Some(g) = gpu { g.replay_cpu(self, &[]); }
         }
         self.draft_block_cpu(anchor, target, k_eff)
     }

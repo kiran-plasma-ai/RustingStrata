@@ -194,7 +194,7 @@ pub(crate) mod dev {
     /// Keep `bytes` free on every device beyond the weight budget and the margin, for the buffers allocated after the
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
-    pub fn set_reserve(bytes: usize) { let mut r = RESERVE.lock().unwrap(); *r = (*r).max(bytes); }
+    pub fn set_reserve(bytes: usize) { let mut r = RESERVE.lock().unwrap(); *r = bytes; }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
