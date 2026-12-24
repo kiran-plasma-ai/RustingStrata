@@ -34,8 +34,12 @@ fn put_w(be: &dyn Backend, w: &[f32]) -> Option<Buf> {
 
 
 impl DFlashGpu {
-    pub fn new(be: &dyn Backend, dflash: &MuseDFlash, target: &MuseModel) -> Option<Self> {
-        if crate::cuda::kv_k_mode() != 0 || crate::cuda::kv_v_mode() != 0 || be.name() != "vulkan" { eprintln!("[muse-gpu-drafter] init skipped: kv mode or backend != vulkan"); return None; }
+    pub fn new(d: &crate::deepseek::mat::dev::Dev, dflash: &MuseDFlash, target: &MuseModel) -> Option<Self> {
+        let be = d.backend0();
+        if crate::cuda::kv_k_mode() != 0 || crate::cuda::kv_v_mode() != 0 || be.name() != "vulkan" || d.backend_count() != 1 {
+            eprintln!("[muse-gpu-drafter] unavailable: requires single-GPU Vulkan with f16 KV cache");
+            return None;
+        }
         let (n, nh, nkv, hd) = (dflash.n_embd, dflash.n_head, dflash.n_head_kv, dflash.head_dim);
         let kvw = nkv * hd;
         let n_ff = dflash.layers.first()?.gate.rows;
@@ -44,13 +48,12 @@ impl DFlashGpu {
         // Generation never runs past target n_ctx, so drafter context stays within max_ctx.
         let max_ctx = target.cfg.n_ctx.clamp(2048, 4096);
         let max_b = TMAX;
-        let alloc = |bytes: usize| -> Option<Buf> { be.alloc(bytes).map_err(|e| { eprintln!("[muse-gpu-drafter] alloc {bytes}B failed: {e:#}"); e }).ok() };
+        let alloc = |bytes: usize| be.alloc(bytes).ok();
         let b4 = |rows: usize, cols: usize| alloc(4 * rows * cols);
 
-        if dflash.fc.gpu.is_none() || dflash.layers.iter().any(|l| [l.wq.gpu, l.wk.gpu, l.wv.gpu, l.wo.gpu, l.gate.gpu, l.up.gpu, l.down.gpu].iter().any(Option::is_none)) { return None; }
-        let fc_t = dflash.fc.gpu?;
-        let out_t = target.lm_head_slot()?;
-        let sel_t = match &dflash.selector { Some(s) => Some(s.hidden.gpu?), None => None };
+        let fc_t = d.local_id(&dflash.fc)?;
+        let out_t = d.local_id(target.lm_head_mat())?;
+        let sel_t = match &dflash.selector { Some(s) => Some(d.local_id(&s.hidden)?), None => None };
 
         let mut kc = Vec::new();
         let mut vc = Vec::new();
@@ -78,15 +81,15 @@ impl DFlashGpu {
             ffn_norm.push(put_w(be, &l.ffn_norm)?);
             attn_conv_b.push(l.attn_conv.as_ref().and_then(|cv| put_w(be, &cv.base)));
             ffn_conv_b.push(l.ffn_conv.as_ref().and_then(|cv| put_w(be, &cv.base)));
-            wq_t.push(l.wq.gpu?);
-            wk_t.push(l.wk.gpu?);
-            wv_t.push(l.wv.gpu?);
-            wo_t.push(l.wo.gpu?);
-            gate_t.push(l.gate.gpu?);
-            up_t.push(l.up.gpu?);
-            down_t.push(l.down.gpu?);
-            conv_t.push(match &l.attn_conv { Some(cv) => Some(cv.proj.gpu?), None => None });
-            fconv_t.push(match &l.ffn_conv { Some(cv) => Some(cv.proj.gpu?), None => None });
+            wq_t.push(d.local_id(&l.wq)?);
+            wk_t.push(d.local_id(&l.wk)?);
+            wv_t.push(d.local_id(&l.wv)?);
+            wo_t.push(d.local_id(&l.wo)?);
+            gate_t.push(d.local_id(&l.gate)?);
+            up_t.push(d.local_id(&l.up)?);
+            down_t.push(d.local_id(&l.down)?);
+            conv_t.push(match &l.attn_conv { Some(cv) => Some(d.local_id(&cv.proj)?), None => None });
+            fconv_t.push(match &l.ffn_conv { Some(cv) => Some(d.local_id(&cv.proj)?), None => None });
         }
         let enc_norm = put_w(be, &dflash.enc_norm)?;
         let out_norm = put_w(be, &dflash.out_norm)?;
@@ -102,7 +105,7 @@ impl DFlashGpu {
             qs: b4(max_b, nh * hd)?, ks: b4(max_b, kvw)?, vs: b4(max_b, kvw)?,
             qn: b4(max_b, nh * hd)?, kn: b4(max_b, kvw)?, att: b4(max_b, nh * hd)?, o: b4(max_b, n)?, tmp: b4(max_b, n)?,
             fg: b4(max_b, n_ff)?, fu: b4(max_b, n_ff)?, fd: b4(max_b, n)?,
-            ws: alloc(4 * 32usize * nh * (max_ctx + max_b))?,
+            ws: alloc(4 * max_b * nh * (max_ctx + TMAX))?,
             feats_buf: b4(max_b, dflash.fc.cols)?, fc_out: b4(max_b, n)?, h_draft: b4(max_b, n)?,
             logits: alloc(4 * (max_b * n_voc + max_b * rank.max(1) + 64))?, step: alloc(4 * 2 * max_b)?,
             ctx_len: 0, history_f16: Vec::new(),
@@ -247,6 +250,7 @@ impl DFlashGpu {
 }
 
 fn top_k_rows(row: &[f32], k: usize) -> Vec<(usize, f32)> {
+    if k == 0 { return Vec::new(); }
     let mut best: Vec<(usize, f32)> = Vec::with_capacity(k);
     for (i, &v) in row.iter().enumerate() {
         if best.len() < k {
@@ -287,5 +291,29 @@ fn select_tokens(sel: Option<&Selector>, raw: &[f32], n_voc: usize, rank: usize,
         out_toks
     } else {
         (0..k_eff).map(|i| crate::ops::argmax(&raw[i * n_voc..(i + 1) * n_voc]) as u32).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_k_rows;
+
+    #[test]
+    fn top_k_rows_selects_highest_values_in_descending_order() {
+        let row: Vec<f32> = (0..200).map(|i| ((i * 37 % 101) as f32) * 0.25).collect();
+        let got = top_k_rows(&row, 16);
+        assert_eq!(got.len(), 16);
+        for w in got.windows(2) {
+            assert!(w[0].1 >= w[1].1, "top_k_rows must be sorted descending");
+        }
+        let mut sorted = row.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        for (i, &(_, v)) in got.iter().enumerate() {
+            assert!((v - sorted[i]).abs() < 1e-6, "rank {i}: got {v}, want {}", sorted[i]);
+        }
+        for (idx, v) in &got {
+            assert_eq!(row[*idx], *v);
+        }
+        assert_eq!(top_k_rows(&row, 0), Vec::new());
     }
 }

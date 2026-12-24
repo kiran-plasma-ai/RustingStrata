@@ -555,7 +555,6 @@ fn decode_tokens(
         let b = d.block_size.max(2);
         std::env::var("STRATA_DFLASH_MAX_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()).filter(|m| *m >= 2).map_or(b, |m| b.min(m))
     });
-    let dflash_prof = std::env::var_os("STRATA_MUSE_DFLASH_PROF").is_some();
     let mut block = fixed.unwrap_or(3).clamp(2, max_block);
     let mut pause = 0;
     let has_drafter = df.is_some() && spec_on;
@@ -581,20 +580,11 @@ fn decode_tokens(
             pause -= 1;
         } else if let Some(dflash) = df.as_deref_mut() && spec_on && rem >= 2 {
             let feats = m.take_pending_feats();
-            let tc = std::time::Instant::now();
             dflash.commit_ctx(&feats);
-            let tm = std::time::Instant::now();
             let k_eff = rem.min(block - 1);
             let draft = dflash.draft_block(next, m, k_eff);
-            let td = std::time::Instant::now();
             if !draft.is_empty() {
                 let (accepted, next_logits) = m.verify_greedy(next, &draft, &eos);
-                if dflash_prof {
-                    let tv = std::time::Instant::now();
-                    eprintln!("[dflash-prof] commit={:.1}ms draft={:.1}ms verify={:.1}ms total={:.1}ms block={} accepted={}/{}",
-                        tm.duration_since(tc).as_secs_f64() * 1e3, td.duration_since(tm).as_secs_f64() * 1e3,
-                        tv.duration_since(td).as_secs_f64() * 1e3, tv.duration_since(tc).as_secs_f64() * 1e3, draft.len(), accepted.len(), draft.len());
-                }
                 if fixed.is_none() && draft.len() == block - 1 {
                     (block, pause) = next_block(block, accepted.len(), max_block);
                 }

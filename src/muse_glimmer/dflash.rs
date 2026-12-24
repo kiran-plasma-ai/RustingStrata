@@ -272,7 +272,7 @@ impl<'a> MuseDFlash<'a> {
         if std::env::var("STRATA_MUSE_NO_GPU_DRAFTER").ok().as_deref() == Some("1") { return; }
         if let Some(d) = crate::deepseek::mat::dev::get() {
             if let Ok(guard) = d.lock() {
-                if let Some(g) = gpu::DFlashGpu::new(guard.backend0(), self, target) { self.gpu = Some(g); }
+                if let Some(g) = gpu::DFlashGpu::new(&guard, self, target) { self.gpu = Some(g); }
             }
             if self.gpu.is_some() { eprintln!("[muse] GPU drafter active"); } else { eprintln!("[muse] GPU drafter unavailable (VRAM/backend)"); }
         }

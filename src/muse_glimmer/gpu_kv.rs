@@ -30,7 +30,9 @@ pub(crate) struct MuseGpu {
 }
 
 impl MuseGpu {
-    pub fn new(be: &dyn Backend, m: &MuseModel, global_cap: usize, max_nt: usize) -> Option<Self> {
+    pub fn new(d: &Dev, m: &MuseModel, global_cap: usize, max_nt: usize) -> Option<Self> {
+        let be = d.backend0();
+        if be.name() != "vulkan" || d.backend_count() != 1 { return None; }
         let cfg = &m.cfg;
         let (n, qw, kvw, ffn) = (cfg.n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_ff);
         let hd = cfg.head_dim;
@@ -173,7 +175,7 @@ impl MuseGpu {
             ($e:expr) => { match $e { Ok(v) => v, Err(e) => { eprintln!("[muse-gpu-kv] op failed at gpu_kv.rs:{}: {e:#}", line!()); return None; } } };
         }
         macro_rules! gt_gpu {
-            ($m:expr) => { match $m.gpu { Some(s) => d.tensor(s), None => return None } };
+            ($m:expr) => { match d.local_id(&$m) { Some(s) => d.tensor(s), None => return None } };
         }
         gt!(be.put(&x0, &self.x, 0));
         gt!(be.put(&steps, &self.step, 0));
@@ -288,7 +290,7 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let global_cap = std::env::var("STRATA_MUSE_GPU_MAX_CTX").ok().and_then(|v| v.parse::<usize>().ok())
         .unwrap_or_else(|| m.cfg.n_ctx.clamp(4096, 131072));
     let max_nt = 512usize;
-    let gpu = MuseGpu::new(guard.backend0(), m, global_cap, max_nt)?;
+    let gpu = MuseGpu::new(&guard, m, global_cap, max_nt)?;
     drop(guard);
     Some(gpu)
 }

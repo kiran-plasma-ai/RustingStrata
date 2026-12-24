@@ -250,7 +250,7 @@ impl<'a> MuseModel<'a> {
 
     /// Target lm_head rows without the logit scale / softcap (DFlash selector input).
     pub fn lm_head_rows(&self, xs: &[&[f32]]) -> Vec<f32> { matvec_rows(&self.out_w, xs) }
-    pub(crate) fn lm_head_slot(&self) -> Option<u32> { self.out_w.gpu }
+    pub(crate) fn lm_head_mat(&self) -> &Mat<'_> { &self.out_w }
 
     pub fn reset(&mut self) {
         for k in &mut self.k_cache { k.clear(); }
@@ -264,8 +264,9 @@ impl<'a> MuseModel<'a> {
     /// GPU K/V rows below `p0` are overwritten in place on the next forward, so only CPU caches need truncating.
     pub fn truncate_to(&mut self, keep: usize) {
         if keep >= self.toks.len() { return; }
+        let pending_start = self.toks.len().saturating_sub(self.pending_feats.len());
         self.toks.truncate(keep);
-        if !self.capture_layers.is_empty() { self.pending_feats.truncate(keep.min(self.pending_feats.len())); }
+        if !self.capture_layers.is_empty() { self.pending_feats.truncate(keep.saturating_sub(pending_start)); }
         if self.gpu_kv.is_some() { return; }
         let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
         for il in 0..self.cfg.n_layer {
@@ -724,5 +725,62 @@ mod tests {
         assert_eq!((acc, idx), (vec![1], 1));
         let (acc, idx) = greedy_accepted_prefix(&draft, &mut [one_hot(1), one_hot(2), one_hot(3), one_hot(5)], &[7]);
         assert_eq!((acc, idx), (vec![1, 2, 3], 3));
+    }
+
+    #[test]
+    fn shared_projections_match_per_matrix_rows_across_widths() {
+        let data_a: Vec<u8> = (0..16u32).flat_map(|i| ((i as f32) * 0.125 - 1.0).to_le_bytes()).collect();
+        let data_b: Vec<u8> = (0..16u32).flat_map(|i| ((i as f32) * -0.0625 + 0.5).to_le_bytes()).collect();
+        let mats = vec![
+            Mat { data: &data_a, ty: crate::quant::GgmlType::F32, rows: 4, cols: 4, cpu: true, gpu: None, scale: 1.0 },
+            Mat { data: &data_b, ty: crate::quant::GgmlType::F32, rows: 4, cols: 4, cpu: true, gpu: None, scale: 1.0 },
+        ];
+        for nt in [1usize, 2, 3, 4, 7] {
+            let x: Vec<f32> = (0..nt * 4).map(|i| (i as f32 * 0.37).sin()).collect();
+            let xs: Vec<&[f32]> = x.chunks_exact(4).collect();
+            let got = crate::deepseek::mat::matvec_rows_shared(&mats, &x, nt, true);
+            assert_eq!(got.len(), 2);
+            for (j, m) in mats.iter().enumerate() {
+                let want: Vec<f32> = xs.iter().flat_map(|r| {
+                    let mut o = vec![0f32; 4];
+                    for (rr, row) in o.iter_mut().enumerate() {
+                        let w: Vec<f32> = (0..4).map(|c| f32::from_le_bytes(m.data[(rr * 4 + c) * 4..(rr * 4 + c + 1) * 4].try_into().unwrap())).collect();
+                        *row = w.iter().zip(r.iter()).map(|(a, b)| a * b).sum();
+                    }
+                    o
+                }).collect();
+                assert_eq!(got[j], want, "matrix {j} nt={nt}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_to_keeps_pending_features_aligned_to_kept_tokens() {
+        let cfg = MuseConfig {
+            n_layer: 1, n_ctx: 512, n_ctx_train: 512, n_embd: 4, n_ff: 4, n_head: 1, n_head_kv: 1,
+            head_dim: 4, n_vocab: 4, eps: 1e-5, post_eps: 1e-8, rope_base: 10000.0, window: 8,
+            swa: vec![true], rope: vec![true], softcap: 0.0, logit_scale: 1.0, n_expert: 0,
+        };
+        let mat = || Mat { data: &[0u8; 64], ty: crate::quant::GgmlType::F32, rows: 4, cols: 4,
+                           cpu: true, gpu: None, scale: 1.0 };
+        let norm = || vec![1.0; 4];
+        let layer = Layer {
+            attn_norm: norm(), wq: mat(), wk: mat(), wv: mat(), wgate: mat(), wo: mat(), q_norm: norm(),
+            k_norm: norm(), post_attn_norm: norm(), ffn_norm: norm(), ffn_gate: mat(), ffn_up: mat(),
+            ffn_down: mat(), post_ffw_norm: norm(),
+        };
+        let mut m = MuseModel {
+            cfg, tok_embd: mat(), out_norm: norm(), out_w: mat(), layers: vec![layer],
+            k_cache: vec![vec![0.0; 400]], v_cache: vec![vec![0.0; 400]],
+            cache_base: vec![0], toks: vec![0; 50], capture_layers: vec![0],
+            pending_feats: (0..10).map(|i| vec![i as f32]).collect(), gpu_kv: None,
+        };
+        // pending_feats holds tokens 40..50; keeping 45 keeps tokens 40..45 (5 entries), dropping 45..50.
+        m.truncate_to(45);
+        assert_eq!(m.toks.len(), 45);
+        assert_eq!(m.pending_feats, (0..5).map(|i| vec![i as f32]).collect::<Vec<_>>());
+        m.truncate_to(38);
+        assert!(m.pending_feats.is_empty());
+        assert_eq!(m.toks.len(), 38);
     }
 }

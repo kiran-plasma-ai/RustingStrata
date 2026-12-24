@@ -194,7 +194,7 @@ pub(crate) mod dev {
     /// Keep `bytes` free on every device beyond the weight budget and the margin, for the buffers allocated after the
     /// budget fills (K/V, state, prompt scratch). Set before the GPUs open, by the architecture's entry; 0 (the
     /// default) leaves the budget as the fraction alone sizes it.
-    pub fn set_reserve(bytes: usize) { let mut r = RESERVE.lock().unwrap(); *r = bytes; }
+    pub fn set_reserve(bytes: usize) { *RESERVE.lock().unwrap() = bytes; }
     /// The weight budget a part gets: the fraction's (or the GB setting's) share, capped so that `margin + reserve`
     /// bytes stay free for everything allocated after the weights.
     fn capped_budget(budget: usize, free: usize, margin: usize, reserve: usize) -> usize {
@@ -1083,6 +1083,11 @@ pub(crate) mod dev {
             Some(id)
         }
         pub(crate) fn tensor(&self, i: u32) -> &GpuTensor { &self.parts[gpu_of(i)].ts[(i & (1 << SHIFT) - 1) as usize] }
+        /// Packed device tensor id of a matrix resident on the first GPU (never staged or on another GPU).
+        pub(crate) fn local_id(&self, m: &Mat) -> Option<u32> {
+            let id = m.gpu?;
+            if id == STAGED || gpu_of(id) != 0 || m.host_only() { None } else { Some(id) }
+        }
         /// First GPU's backend handle: for model forward passes that record their own dispatches while holding the `Dev` lock.
         pub(crate) fn backend0(&self) -> &dyn Backend { self.parts[0].be.as_ref() }
         pub(crate) fn backend_count(&self) -> usize { self.parts.len() }
@@ -2129,7 +2134,7 @@ pub(crate) mod dev {
             if n == 0 || cols == 0 || ms.iter().any(|(m, j)| self.part_of(m) != Some(d) || m.gpu == Some(STAGED) || m.cols != cols || (j + 1) * n * cols > x.len()) { return None; }
             let p = &self.parts[d];
             let be = p.be.as_ref();
-            if !verify && n <= 4 { return None; }
+            if !verify && n != 1 { return None; }
             // Grow the shared rows scratch up to 64 MiB per buffer for long batches; slice into the base
             // scratch when that is not enough or VRAM is tight, rather than dropping to CPU.
             const MAX_BUF_BYTES: usize = 64 * 1024 * 1024;
@@ -2166,7 +2171,7 @@ pub(crate) mod dev {
                 let w = self.tensor(m.gpu?);
                 let src = bx.addr() + (4 * j * n * cols) as u64;
                 let dst = by.addr() + 4 * yo as u64;
-                if verify {
+                if verify || n == 1 {
                     // Preserve decode arithmetic across speculative widths, including
                     // backends whose multi-vector kernel accepts at most four rows.
                     for t in (0..n).step_by(4) {
@@ -2761,12 +2766,16 @@ pub fn matvec_rows_sets(ms: &[(Mat, usize)], x: &[f32], n: usize) -> Vec<f32> {
 /// is resident on one device, else per-matrix fallback. `verify` keeps decode's `gemvn` arithmetic for `nt > 4` too
 /// (speculative verification); `nt <= 4` uses `gemvn` either way, matching `matvec_rows`.
 pub fn matvec_rows_shared(ms: &[Mat], x: &[f32], nt: usize, verify: bool) -> Vec<Vec<f32>> {
+    if ms.is_empty() { return Vec::new(); }
     if let Some(first) = ms.first() {
         let entries: Vec<(Mat, usize)> = ms.iter().map(|&m| (m, 0)).collect();
-        if let Some(mut buf) = dev::get()
-            .filter(|_| ms.iter().all(|m| !m.host_only() && m.cols == first.cols))
-            .and_then(|d| d.lock().unwrap().rows_sets(&entries, x, nt, verify || nt <= 4))
-        {
+        if let Some(mut buf) = dev::get().and_then(|d| {
+            let g = d.lock().ok()?;
+            if g.backend_count() != 1 || g.backend0().name() != "vulkan" || !ms.iter().all(|m| g.local_id(m).is_some() && m.cols == first.cols) {
+                return None;
+            }
+            g.rows_sets(&entries, x, nt, verify)
+        }) {
             let mut out: Vec<Vec<f32>> = (0..ms.len()).map(|_| Vec::new()).collect();
             for i in (0..ms.len()).rev() {
                 out[i] = buf.split_off(buf.len() - nt * ms[i].rows);

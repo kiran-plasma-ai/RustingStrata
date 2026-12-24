@@ -27,7 +27,7 @@ void main() {
     uint g = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     uint t = g / p.nh, qh = g % p.nh, gqa = p.nh / p.nkv, kh = qh / gqa;
     uint qbase = (t * p.nh + qh) * p.hd;
-    uint lo = p.win > 0u ? ((p.start + t + 1u) > p.win ? (p.start + t + 1u - p.win) : 0u) : 0u;
+    uint lo = min(p.start, p.win > 0u ? ((p.start + t + 1u) > p.win ? (p.start + t + 1u - p.win) : 0u) : 0u);
     uint n_ctx = p.start > lo ? p.start - lo : 0u;
     uint n_all = n_ctx + p.b_len;
 
