@@ -260,6 +260,28 @@ impl<'a> MuseModel<'a> {
         self.pending_feats.clear();
     }
 
+    /// Keep only the first `keep` committed tokens, discarding any generated or diverged suffix from K/V state.
+    /// GPU K/V rows below `p0` are overwritten in place on the next forward, so only CPU caches need truncating.
+    pub fn truncate_to(&mut self, keep: usize) {
+        if keep >= self.toks.len() { return; }
+        self.toks.truncate(keep);
+        if !self.capture_layers.is_empty() { self.pending_feats.truncate(keep.min(self.pending_feats.len())); }
+        if self.gpu_kv.is_some() { return; }
+        let kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        for il in 0..self.cfg.n_layer {
+            let base = self.cache_base[il];
+            if keep <= base {
+                self.k_cache[il].clear();
+                self.v_cache[il].clear();
+                self.cache_base[il] = keep;
+            } else {
+                let rows = keep - base;
+                self.k_cache[il].truncate(rows * kvw);
+                self.v_cache[il].truncate(rows * kvw);
+            }
+        }
+    }
+
     fn attention(&self, il: usize, q: &[f32], p0: usize, nt: usize) -> Vec<f32> {
         let cfg = &self.cfg;
         let (nh, nkv, hd) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
@@ -340,6 +362,19 @@ impl<'a> MuseModel<'a> {
             let out = crate::deepseek::mat::dev::get().and_then(|d| {
                 let guard = d.lock().unwrap();
                 let be = guard.backend0();
+                // Branch rewind into compacted SWA territory: rebuild SWA rows from the shared prefix on GPU
+                // rather than dropping GPU K/V permanently and running the rest of a long prompt on CPU.
+                if p0 > 0 && p0 < gpu.swa_base() {
+                    gpu.reset_window();
+                    let mut off = 0usize;
+                    let prefix: Vec<u32> = self.toks[..p0].to_vec();
+                    while off < p0 {
+                        let end = (off + 512).min(p0);
+                        let chunk: Vec<(u32, Option<&[f32]>)> = prefix[off..end].iter().map(|&t| (t, None)).collect();
+                        if gpu.forward(be, &guard, self, &chunk, off, false, false).is_none() { return None; }
+                        off = end;
+                    }
+                }
                 gpu.forward(be, &guard, self, seq, p0, want_last, all_logits)
             });
             self.gpu_kv = Some(gpu);

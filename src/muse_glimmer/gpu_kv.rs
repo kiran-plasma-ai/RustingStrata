@@ -34,7 +34,7 @@ impl MuseGpu {
         let cfg = &m.cfg;
         let (n, qw, kvw, ffn) = (cfg.n_embd, cfg.n_head * cfg.head_dim, cfg.n_head_kv * cfg.head_dim, cfg.n_ff);
         let hd = cfg.head_dim;
-        let swa_cap = cfg.window.max(1) + max_nt;
+        let swa_cap = 2 * cfg.window.max(1) + max_nt;
         let mut kv_row_k = Vec::with_capacity(cfg.n_layer);
         let mut kv_row_v = Vec::with_capacity(cfg.n_layer);
         let mut kc = Vec::with_capacity(cfg.n_layer);
@@ -43,15 +43,8 @@ impl MuseGpu {
             let kv_w_row = be.kv_words(kvw, hd).max(1);
             let kv_v_row = be.kv_words_v(kvw, hd).max(1);
             let rows = if cfg.swa[il] { swa_cap } else { global_cap };
-            // Global layers (13 of 52) keep K/V in host-mapped memory so VRAM stays free for compute workspaces;
-            // SWA layers (39 of 52, ring-compacted to the 2K window) stay in device VRAM.
-            let (kbuf, vbuf) = if cfg.swa[il] {
-                (be.alloc(rows * kv_w_row * 2).ok()?, be.alloc(rows * kv_v_row * 2).ok()?)
-            } else {
-                (be.alloc_host(rows * kv_w_row * 2).ok()?, be.alloc_host(rows * kv_v_row * 2).ok()?)
-            };
-            kc.push(kbuf);
-            vc.push(vbuf);
+            kc.push(be.alloc(rows * kv_w_row * 2).ok()?);
+            vc.push(be.alloc(rows * kv_v_row * 2).ok()?);
             kv_row_k.push(kv_w_row * 2);
             kv_row_v.push(kv_v_row * 2);
         }
@@ -94,6 +87,11 @@ impl MuseGpu {
         })
     }
 
+    pub fn swa_base(&self) -> usize { self.swa_base }
+
+    /// Reset only the SWA window anchor so a branch rewind can replay prefix tokens into the same buffers.
+    pub fn reset_window(&mut self) { self.swa_base = 0; }
+
     fn gemv(be: &dyn Backend, w: &crate::backend::GpuTensor, x: u64, y: u64, nt: usize, cols: usize, rows: usize) -> anyhow::Result<()> {
         if nt <= TMAX { be.gemvn(w, x, cols, y, rows, nt) } else { be.gemm_dense(w, nt, x, cols, y, rows, 0) }
     }
@@ -122,8 +120,13 @@ impl MuseGpu {
             return Some((all_log, all_cap));
         }
 
-        // Reconcile SWA window base with incoming absolute position (fresh reset, rewind, or window slide).
-        if p0 == 0 || p0 < self.swa_base { self.swa_base = 0; }
+        // Reconcile SWA window base with incoming absolute position (fresh reset or window slide).
+        // A backward jump before swa_base would read rows compaction already dropped: let CPU replay rebuild.
+        if p0 == 0 {
+            self.swa_base = 0;
+        } else if p0 < self.swa_base {
+            return None;
+        }
         let mut loc0 = p0 - self.swa_base;
         if loc0 + nt > self.swa_cap {
             let new_base = p0.saturating_sub(cfg.window);
@@ -283,7 +286,7 @@ pub(crate) fn open_for_model(m: &MuseModel) -> Option<MuseGpu> {
     let guard = d.lock().unwrap();
     if guard.backend_count() != 1 || guard.backend0().name() != "vulkan" { return None; }
     let global_cap = std::env::var("STRATA_MUSE_GPU_MAX_CTX").ok().and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| m.cfg.n_ctx.min(32768).max(4096)).max(2048);
+        .unwrap_or_else(|| m.cfg.n_ctx.clamp(4096, 131072));
     let max_nt = 512usize;
     let gpu = MuseGpu::new(guard.backend0(), m, global_cap, max_nt)?;
     drop(guard);
